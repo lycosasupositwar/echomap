@@ -56,6 +56,7 @@ EXCLUDED_CSI_DEVICE_CLASSES = frozenset(
 )
 EXCLUDED_SYSTEM_KEYWORDS = (
     "nspanel",
+    "ns_panel",
     "blueprint",
     "nextion",
     "tft",
@@ -71,6 +72,11 @@ EXCLUDED_SYSTEM_KEYWORDS = (
     "wifi_signal",
     "free_heap",
     "bluetooth",
+    "zigbee2mqtt_bridge",
+    "zigbee2mqtt bridge",
+    "permit_join",
+    "z2m_bridge",
+    "z2m bridge",
 )
 EXCLUDED_DOOR_KEYWORDS = (
     "nspanel",

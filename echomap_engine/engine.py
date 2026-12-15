@@ -1092,6 +1092,31 @@ class IdentityManager:
         return enriched, status
 
 
+_EXCLUDED_SYSTEM_NODE_KEYWORDS = (
+    "nspanel",
+    "ns_panel",
+    "blueprint",
+    "nextion",
+    "screensaver",
+    "current_page",
+    "version_esphome",
+    "display_mode",
+    "display_current_brightness",
+    "zigbee2mqtt_bridge",
+    "zigbee2mqtt bridge",
+    "permit_join",
+    "z2m_bridge",
+    "z2m bridge",
+)
+
+
+def _is_excluded_system_node(node_id: Any) -> bool:
+    text = str(node_id or "").strip().lower()
+    if not text:
+        return False
+    return any(kw in text for kw in _EXCLUDED_SYSTEM_NODE_KEYWORDS)
+
+
 class LiveIngestionPipeline:
     """Stateful real-time ingestion pipeline for `mode == 'live'`."""
 
@@ -1122,6 +1147,8 @@ class LiveIngestionPipeline:
         self._ha_node_floors: dict[str, str | None] = {}
         self._ha_node_areas: dict[str, str | None] = {}
         self._ha_node_meta: dict[str, dict[str, Any]] = {}
+        self._ha_node_ids: set[str] = set()
+        self._ha_nodes_received: bool = False
         self._node_floor_overrides: dict[str, str] = {}
         self._room_layouts: dict[str, dict[str, Any]] = {}
         self._saved_node_positions: dict[str, dict[str, float]] = {}
@@ -1219,7 +1246,7 @@ class LiveIngestionPipeline:
                     self._csi_links[pair] = val
                 else:
                     key_str = str(raw_key).strip()
-                    if key_str:
+                    if key_str and not _is_excluded_system_node(key_str):
                         self._csi_node_samples[key_str] = val
         elif isinstance(raw_csi, Sequence) and not isinstance(raw_csi, (str, bytes)):
             links: list[Any] = []
@@ -1334,14 +1361,19 @@ class LiveIngestionPipeline:
         for a, b in self._lqi_matrix:
             all_node_ids_set.add(a)
             all_node_ids_set.add(b)
-        all_node_ids_set.update(nid for nid in self._ha_node_floors if nid)
-        all_node_ids_set.update(nid for nid in self._ha_node_areas if nid)
-        all_node_ids_set.update(nid for nid in self._node_floor_overrides if nid)
-        all_node_ids_set.update(nid for nid in self._saved_node_positions if nid)
-        for existing in self._last_map_snapshot.get("nodes", []):
-            if isinstance(existing, Mapping) and existing.get("id"):
-                all_node_ids_set.add(str(existing["id"]).strip())
-        all_node_ids = sorted(all_node_ids_set)
+        if self._ha_nodes_received:
+            all_node_ids_set.update(nid for nid in self._ha_node_ids if nid)
+        else:
+            all_node_ids_set.update(nid for nid in self._ha_node_floors if nid)
+            all_node_ids_set.update(nid for nid in self._ha_node_areas if nid)
+            all_node_ids_set.update(nid for nid in self._node_floor_overrides if nid)
+            all_node_ids_set.update(nid for nid in self._saved_node_positions if nid)
+            for existing in self._last_map_snapshot.get("nodes", []):
+                if isinstance(existing, Mapping) and existing.get("id"):
+                    all_node_ids_set.add(str(existing["id"]).strip())
+        all_node_ids = sorted(
+            nid for nid in all_node_ids_set if nid and not _is_excluded_system_node(nid)
+        )
 
         effective_ha_floors: dict[str, str | None] = {}
         for nid in all_node_ids:
@@ -1506,7 +1538,10 @@ class LiveIngestionPipeline:
                 self._node_floor_overrides = {
                     str(k).strip(): str(v).strip()
                     for k, v in overrides["node_floor_overrides"].items()
-                    if str(k).strip() and v is not None and str(v).strip()
+                    if str(k).strip()
+                    and not _is_excluded_system_node(k)
+                    and v is not None
+                    and str(v).strip()
                 }
             if isinstance(overrides.get("room_layouts"), Mapping):
                 for raw_aid, raw_layout in overrides["room_layouts"].items():
@@ -1516,7 +1551,7 @@ class LiveIngestionPipeline:
             if isinstance(overrides.get("node_positions"), Mapping):
                 for raw_nid, raw_pos in overrides["node_positions"].items():
                     nid = str(raw_nid or "").strip()
-                    if not nid or not isinstance(raw_pos, Mapping):
+                    if not nid or _is_excluded_system_node(nid) or not isinstance(raw_pos, Mapping):
                         continue
                     try:
                         nx = round(float(raw_pos["x"]), 3)
@@ -1547,8 +1582,14 @@ class LiveIngestionPipeline:
             topology_dirty = True
 
         if "lqi_matrix" in payload:
+            parsed_lqi = _parse_pair_float_map(payload["lqi_matrix"], ("lqi", "value"))
             self._lqi_matrix.update(
-                _parse_pair_float_map(payload["lqi_matrix"], ("lqi", "value"))
+                {
+                    pair: val
+                    for pair, val in parsed_lqi.items()
+                    if not _is_excluded_system_node(pair[0])
+                    and not _is_excluded_system_node(pair[1])
+                }
             )
             topology_dirty = True
 
@@ -1589,7 +1630,7 @@ class LiveIngestionPipeline:
                 if not isinstance(raw_node, Mapping):
                     continue
                 nid = str(raw_node.get("id") or raw_node.get("entity_id") or "").strip()
-                if not nid:
+                if not nid or _is_excluded_system_node(nid) or _is_excluded_system_node(raw_node.get("entity_id")) or _is_excluded_system_node(raw_node.get("name")):
                     continue
                 incoming_ids.add(nid)
                 raw_area = raw_node.get("area_id")
@@ -1606,13 +1647,20 @@ class LiveIngestionPipeline:
                 if fid is None and area_id:
                     fid = room_floor_by_area.get(area_id)
                 self._ha_node_floors[nid] = fid
-            removed_ids = set(self._ha_node_meta.keys()) - incoming_ids
+            self._ha_nodes_received = True
+            removed_ids = (
+                set(self._ha_node_meta.keys())
+                | set(self._ha_node_areas.keys())
+                | set(self._ha_node_floors.keys())
+                | self._ha_node_ids
+            ) - incoming_ids
+            self._ha_node_ids = incoming_ids
             if removed_ids:
                 for rid in removed_ids:
                     self._ha_node_areas.pop(rid, None)
                     self._ha_node_floors.pop(rid, None)
                     self._ha_node_meta.pop(rid, None)
-                    self._latest_csi.pop(rid, None)
+                    self._csi_node_samples.pop(rid, None)
                 self._tracker.reset()
             topology_dirty = True
 

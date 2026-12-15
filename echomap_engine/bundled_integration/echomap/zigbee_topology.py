@@ -545,6 +545,17 @@ def collect_z2m_linkquality_fallback(
         attrs = getattr(state_obj, "attributes", None)
         attrs_map: Mapping[str, Any] = attrs if isinstance(attrs, Mapping) else {}
         low_eid = eid.lower()
+        if any(
+            kw in low_eid
+            for kw in (
+                "nspanel",
+                "ns_panel",
+                "zigbee2mqtt_bridge",
+                "permit_join",
+                "z2m_bridge",
+            )
+        ):
+            continue
 
         is_lqi_sensor = (
             low_eid.endswith("_linkquality")
