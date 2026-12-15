@@ -253,6 +253,7 @@ def step_tracking(
     stairs: Sequence[Mapping[str, Any]] | None = None,
     node_floor_overrides: Mapping[str, str] | None = None,
     unassigned_nodes: Sequence[str] | None = None,
+    all_residents_away: bool = False,
     timestamp: float | None = None,
 ) -> dict[str, Any]:
     """Run one particle-filter tracking step and return the full map snapshot."""
@@ -336,6 +337,7 @@ def step_tracking(
         breathing_by_area=breathing_by_area,
         floors=resolved_floors,
         stairs=resolved_stairs,
+        all_residents_away=all_residents_away,
         timestamp=resolved_ts,
     )
 
@@ -519,6 +521,25 @@ class DemoScenarioSimulator:
             seed=seed,
         )
         self._step_idx = 0
+        self._known_people: list[dict[str, Any]] = [
+            {
+                "id": "person.alice",
+                "entity_id": "person.alice",
+                "name": "Alice",
+                "state": "home",
+                "trackers": ["device_tracker.alice_phone"],
+                "last_changed": None,
+            },
+            {
+                "id": "person.bob",
+                "entity_id": "person.bob",
+                "name": "Bob",
+                "state": "not_home",
+                "trackers": ["device_tracker.bob_phone"],
+                "last_changed": None,
+            },
+        ]
+        self._entry_door_sensors: list[str] = ["binary_sensor.front_door"]
 
     def set_layout_overrides(self, overrides: Mapping[str, Any]) -> None:
         """Apply persisted floor, stair, room_layouts, node_positions, or node_floor_overrides updates."""
@@ -682,7 +703,7 @@ class DemoScenarioSimulator:
                 )
             )
 
-        return step_tracking(
+        snap = step_tracking(
             self._tracker,
             bounds=self._bounds,
             rooms=self._rooms,
@@ -694,6 +715,23 @@ class DemoScenarioSimulator:
             node_floor_overrides=self._node_floor_overrides,
             timestamp=ts,
         )
+        enriched_targets: list[dict[str, Any]] = []
+        for idx, t in enumerate(snap.get("targets", [])):
+            item = dict(t)
+            if idx == 0:
+                item["display_name"] = "Alice"
+                item["identity_id"] = "person.alice"
+                item["identity_source"] = "single_home"
+            else:
+                item["display_name"] = None
+                item["identity_id"] = None
+                item["identity_source"] = None
+            enriched_targets.append(item)
+        snap["targets"] = enriched_targets
+        snap["known_people"] = [dict(p) for p in self._known_people]
+        snap["entry_door_sensors"] = list(self._entry_door_sensors)
+        snap["house_occupancy_status"] = "occupied_known"
+        return snap
 
 
 def _parse_pair_key(raw_key: Any) -> tuple[str, str] | None:
@@ -800,6 +838,260 @@ def _rooms_bounds(rooms: Sequence[Mapping[str, Any]]) -> dict[str, float]:
     }
 
 
+class IdentityManager:
+    """Generic resident identity matcher and empty-house state evaluator."""
+
+    def __init__(self, correlation_window_s: float = 120.0) -> None:
+        self.correlation_window_s = float(correlation_window_s)
+        self._known_people: list[dict[str, Any]] = []
+        self._prev_states: dict[str, str] = {}
+        self._recent_arrivals: dict[str, float] = {}
+        self._recent_entry_doors: dict[str, tuple[float, tuple[float, float] | None]] = {}
+        self._target_identities: dict[str, tuple[str, str, str]] = {}
+
+    @property
+    def known_people(self) -> list[dict[str, Any]]:
+        """Return shallow copies of known residents."""
+        return [dict(p) for p in self._known_people]
+
+    @staticmethod
+    def _norm_state(raw: Any) -> str:
+        text = str(raw or "").strip().lower()
+        if not text or text == "unknown":
+            return "unknown"
+        if text == "unavailable":
+            return "unavailable"
+        if text == "home":
+            return "home"
+        if text == "not_home":
+            return "not_home"
+        return "not_home"
+
+    def update_people(
+        self, raw_people: Iterable[Mapping[str, Any]], timestamp: float
+    ) -> None:
+        """Update known residents and detect not_home -> home arrival transitions."""
+        normalized: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw in raw_people:
+            if not isinstance(raw, Mapping):
+                continue
+            eid = str(raw.get("entity_id") or raw.get("id") or "").strip()
+            if not eid or eid in seen:
+                continue
+            seen.add(eid)
+            state = self._norm_state(raw.get("state"))
+            name = str(raw.get("name") or eid).strip() or eid
+            trackers = [
+                str(t).strip()
+                for t in (raw.get("trackers") or ())
+                if str(t or "").strip()
+            ]
+            entry = {
+                "id": str(raw.get("id") or eid),
+                "entity_id": eid,
+                "name": name,
+                "state": state,
+                "trackers": trackers,
+                "last_changed": raw.get("last_changed"),
+            }
+            normalized.append(entry)
+
+            prev_state = self._prev_states.get(eid)
+            if prev_state == "not_home" and state == "home":
+                self._recent_arrivals[eid] = float(timestamp)
+            elif state == "not_home":
+                self._recent_arrivals.pop(eid, None)
+                for tid, (bound_id, _, _) in list(self._target_identities.items()):
+                    if bound_id == eid:
+                        self._target_identities.pop(tid, None)
+            self._prev_states[eid] = state
+
+        self._known_people = normalized
+
+    def record_door_events(
+        self,
+        door_events: Iterable[Mapping[str, Any]],
+        timestamp: float,
+        *,
+        room_centroids: Mapping[str, tuple[float, float]] | None = None,
+    ) -> None:
+        """Record opening events only for doors explicitly flagged is_entry_door=True."""
+        for door in door_events:
+            if not isinstance(door, Mapping):
+                continue
+            if not bool(door.get("is_entry_door")):
+                continue
+            if not bool(door.get("is_open")):
+                continue
+            door_id = str(door.get("door_id") or door.get("entity_id") or "").strip()
+            if not door_id:
+                continue
+            raw_ts = door.get("last_opened_ts", timestamp)
+            try:
+                open_ts = float(raw_ts)
+            except (TypeError, ValueError):
+                open_ts = float(timestamp)
+            if not math.isfinite(open_ts):
+                open_ts = float(timestamp)
+
+            pos: tuple[float, float] | None = None
+            raw_pos = door.get("position")
+            if isinstance(raw_pos, (tuple, list)) and len(raw_pos) >= 2:
+                try:
+                    px, py = float(raw_pos[0]), float(raw_pos[1])
+                    if math.isfinite(px) and math.isfinite(py):
+                        pos = (px, py)
+                except (TypeError, ValueError):
+                    pos = None
+            if pos is None and room_centroids and door.get("area_id"):
+                pos = room_centroids.get(str(door["area_id"]).strip())
+
+            self._recent_entry_doors[door_id] = (open_ts, pos)
+
+    def all_residents_away(self) -> bool:
+        """Return True only when >=1 resident is known and ALL are confirmed not_home."""
+        if not self._known_people:
+            return False
+        return all(p["state"] == "not_home" for p in self._known_people)
+
+    def apply(
+        self, targets: Sequence[Mapping[str, Any]], timestamp: float
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Bind resident identities to active targets and return (targets, house_status)."""
+        ts = float(timestamp)
+        window = self.correlation_window_s
+
+        self._recent_arrivals = {
+            pid: ats
+            for pid, ats in self._recent_arrivals.items()
+            if abs(ts - ats) <= window
+        }
+        self._recent_entry_doors = {
+            did: val
+            for did, val in self._recent_entry_doors.items()
+            if abs(ts - val[0]) <= window
+        }
+
+        people_by_id = {p["id"]: p for p in self._known_people}
+        active_tids = {
+            str(t.get("id") or "")
+            for t in targets
+            if isinstance(t, Mapping) and t.get("id")
+        }
+        for tid in list(self._target_identities):
+            if tid not in active_tids:
+                self._target_identities.pop(tid, None)
+                continue
+            bound_id, _, _ = self._target_identities[tid]
+            person = people_by_id.get(bound_id)
+            if person is None or person["state"] != "home":
+                self._target_identities.pop(tid, None)
+
+        # Rule 2: Entry-door correlation within ±120s window.
+        bound_people = {
+            bound_id for (bound_id, _, _) in self._target_identities.values()
+        }
+        if self._recent_arrivals and self._recent_entry_doors:
+            sorted_arrivals = sorted(
+                self._recent_arrivals.items(), key=lambda item: item[1], reverse=True
+            )
+            sorted_doors = sorted(
+                self._recent_entry_doors.items(),
+                key=lambda item: item[1][0],
+                reverse=True,
+            )
+            for pid, arr_ts in sorted_arrivals:
+                person = people_by_id.get(pid)
+                if person is None or person["state"] != "home" or pid in bound_people:
+                    continue
+                matched_door_pos: tuple[float, float] | None = None
+                door_matched = False
+                for _, (door_ts, door_pos) in sorted_doors:
+                    if abs(arr_ts - door_ts) <= window:
+                        door_matched = True
+                        matched_door_pos = door_pos
+                        break
+                if not door_matched:
+                    continue
+
+                candidates = [
+                    t
+                    for t in targets
+                    if isinstance(t, Mapping)
+                    and t.get("id")
+                    and (
+                        str(t["id"]) not in self._target_identities
+                        or self._target_identities[str(t["id"])][2] != "door_entry"
+                    )
+                ]
+                if not candidates:
+                    continue
+                if matched_door_pos is not None:
+                    best_target = min(
+                        candidates,
+                        key=lambda t: math.hypot(
+                            float(t.get("x", 0.0)) - matched_door_pos[0],
+                            float(t.get("y", 0.0)) - matched_door_pos[1],
+                        ),
+                    )
+                else:
+                    best_target = candidates[0]
+                best_tid = str(best_target["id"])
+                self._target_identities[best_tid] = (
+                    pid,
+                    str(person["name"]),
+                    "door_entry",
+                )
+                bound_people.add(pid)
+
+        # Rule 1: Single known resident at home.
+        home_people = [p for p in self._known_people if p["state"] == "home"]
+        if len(home_people) == 1:
+            sole = home_people[0]
+            sole_id = str(sole["id"])
+            if sole_id not in bound_people:
+                for t in targets:
+                    if not isinstance(t, Mapping) or not t.get("id"):
+                        continue
+                    tid = str(t["id"])
+                    if tid not in self._target_identities:
+                        self._target_identities[tid] = (
+                            sole_id,
+                            str(sole["name"]),
+                            "single_home",
+                        )
+                        bound_people.add(sole_id)
+                        break
+
+        enriched: list[dict[str, Any]] = []
+        for t in targets:
+            if not isinstance(t, Mapping):
+                continue
+            item = dict(t)
+            tid = str(item.get("id") or "")
+            ident = self._target_identities.get(tid)
+            if ident is not None:
+                item["identity_id"] = ident[0]
+                item["display_name"] = ident[1]
+                item["identity_source"] = ident[2]
+            else:
+                item["identity_id"] = None
+                item["display_name"] = None
+                item["identity_source"] = None
+            enriched.append(item)
+
+        # Rule 3: House occupancy status.
+        if self.all_residents_away():
+            status = "unknown_presence" if enriched else "empty_confirmed"
+        elif home_people or any(t.get("identity_id") is not None for t in enriched):
+            status = "occupied_known"
+        else:
+            status = "unknown"
+
+        return enriched, status
+
+
 class LiveIngestionPipeline:
     """Stateful real-time ingestion pipeline for `mode == 'live'`."""
 
@@ -835,6 +1127,8 @@ class LiveIngestionPipeline:
         self._saved_node_positions: dict[str, dict[str, float]] = {}
         self._wall_overrides: list[dict[str, Any]] | None = None
         self._previous_positions: dict[str, tuple[float, float]] = {}
+        self._identity_manager = IdentityManager()
+        self._entry_door_sensors: list[str] = []
         self._last_map_snapshot: dict[str, Any] = {
             "bounds": {"width_m": 0.0, "height_m": 0.0},
             "nodes": [],
@@ -1315,14 +1609,48 @@ class LiveIngestionPipeline:
         if "csi_samples" in payload:
             self._update_csi(payload["csi_samples"])
 
-        if "door_events" in payload:
-            self._update_doors(payload["door_events"], resolved_ts)
+        if "entry_door_sensors" in payload and isinstance(
+            payload["entry_door_sensors"], Sequence
+        ) and not isinstance(payload["entry_door_sensors"], (str, bytes)):
+            self._entry_door_sensors = [
+                str(e).strip()
+                for e in payload["entry_door_sensors"]
+                if str(e or "").strip()
+            ]
 
-        if "plug_states" in payload:
-            self._update_plugs(payload["plug_states"])
+        if "known_people" in payload and isinstance(
+            payload["known_people"], Sequence
+        ) and not isinstance(payload["known_people"], (str, bytes)):
+            self._identity_manager.update_people(payload["known_people"], resolved_ts)
 
         if topology_dirty:
             self._recompute_topology_snapshot()
+            topology_dirty = False
+
+        if "door_events" in payload:
+            self._update_doors(payload["door_events"], resolved_ts)
+            room_centroids: dict[str, tuple[float, float]] = {}
+            for room in self._last_map_snapshot.get("rooms", []):
+                if isinstance(room, Mapping) and room.get("area_id"):
+                    cent = _room_centroid(room)
+                    if cent is not None:
+                        room_centroids[str(room["area_id"])] = cent
+            entry_set = {e.lower() for e in self._entry_door_sensors}
+            enriched_door_events: list[dict[str, Any]] = []
+            for d in self._door_events.values():
+                d_copy = dict(d)
+                did = str(d_copy.get("door_id") or "")
+                if "is_entry_door" not in d_copy and entry_set:
+                    d_copy["is_entry_door"] = did.lower() in entry_set
+                enriched_door_events.append(d_copy)
+            self._identity_manager.record_door_events(
+                enriched_door_events,
+                resolved_ts,
+                room_centroids=room_centroids,
+            )
+
+        if "plug_states" in payload:
+            self._update_plugs(payload["plug_states"])
 
         self._has_data = True
         return self.step(timestamp=resolved_ts)
@@ -1348,6 +1676,7 @@ class LiveIngestionPipeline:
                     adjusted_csi[pair] = val
 
         radio_links = self._build_live_radio_links(node_positions)
+        all_away = self._identity_manager.all_residents_away()
         snapshot = step_tracking(
             self._tracker,
             map_snapshot=map_snap,
@@ -1361,10 +1690,19 @@ class LiveIngestionPipeline:
             stairs=map_snap.get("stairs"),
             node_floor_overrides=map_snap.get("node_floor_overrides"),
             unassigned_nodes=map_snap.get("unassigned_nodes"),
+            all_residents_away=all_away,
             timestamp=resolved_ts,
         )
         if map_snap.get("nodes"):
             snapshot["nodes"] = [dict(n) for n in map_snap["nodes"]]
+
+        enriched_targets, house_status = self._identity_manager.apply(
+            snapshot.get("targets", []), resolved_ts
+        )
+        snapshot["targets"] = enriched_targets
+        snapshot["known_people"] = self._identity_manager.known_people
+        snapshot["entry_door_sensors"] = list(self._entry_door_sensors)
+        snapshot["house_occupancy_status"] = house_status
         return snapshot
 
 

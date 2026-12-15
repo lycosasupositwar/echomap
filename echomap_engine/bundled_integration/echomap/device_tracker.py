@@ -67,6 +67,9 @@ class EchoMapTargetTracker(TrackerEntity):
         self._area_id: str | None = None
         self._detected_by: list[str] = []
         self._primary_sensor: str | None = None
+        self._display_name: str | None = None
+        self._identity_id: str | None = None
+        self._identity_source: str | None = None
         if initial_target is not None:
             self._apply_target_fields(initial_target)
 
@@ -113,6 +116,9 @@ class EchoMapTargetTracker(TrackerEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         return {
             "target_id": self._target_id,
+            "display_name": self._display_name,
+            "identity_id": self._identity_id,
+            "identity_source": self._identity_source,
             "x": self._x,
             "y": self._y,
             "z": self._z,
@@ -152,6 +158,13 @@ class EchoMapTargetTracker(TrackerEntity):
             primary = detected[0]
         self._primary_sensor = primary
 
+        raw_disp = target.get("display_name")
+        self._display_name = str(raw_disp).strip() if raw_disp else None
+        raw_ident = target.get("identity_id")
+        self._identity_id = str(raw_ident).strip() if raw_ident else None
+        raw_src = target.get("identity_source")
+        self._identity_source = str(raw_src).strip() if raw_src else None
+
     def update_from_target(self, target: Mapping[str, Any]) -> None:
         """Update target spatial attributes from an EchoMap snapshot."""
         self._apply_target_fields(target)
@@ -165,6 +178,9 @@ class EchoMapTargetTracker(TrackerEntity):
         self._area_id = None
         self._detected_by = []
         self._primary_sensor = None
+        self._display_name = None
+        self._identity_id = None
+        self._identity_source = None
         if getattr(self, "hass", None) is not None:
             self.async_write_ha_state()
 

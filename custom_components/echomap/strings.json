@@ -30,7 +30,13 @@
           "excluded_entities": "Excluded entities from auto-discovery",
           "room_entities": "Room or subzone entities",
           "deterministic_entities": "Zigbee door, window, or power plug entities",
-          "csi_sensors": "Wi-Fi CSI sensor entities"
+          "csi_sensors": "Wi-Fi CSI sensor entities",
+          "entry_door_sensors": "Entry door / garage sensors (optional)",
+          "tracked_people": "Tracked residents / mobile trackers (optional)"
+        },
+        "data_description": {
+          "entry_door_sensors": "Select one or more binary_sensor entities used to correlate resident arrivals. If left empty, all discovered door and garage_door sensors are used.",
+          "tracked_people": "Select person or mobile device_tracker entities to identify targets and detect an empty home. Leave empty to auto-discover residents."
         }
       }
     },

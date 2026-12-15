@@ -57,6 +57,7 @@ class DoorEvent:
     radius_m: float = 1.0
     floor_id: str | None = None
     floor_ids: tuple[str, ...] = ()
+    is_entry_door: bool = False
 
     def is_passable(self, timestamp: float | None, grace_s: float = 30.0) -> bool:
         """Return True if the door is open or was opened within grace_s seconds."""
@@ -373,6 +374,7 @@ def _normalize_doors(door_events: Sequence[Any] | None) -> list[DoorEvent]:
                 radius_m=float(raw.get("radius_m", 1.0)),
                 floor_id=floor_id,
                 floor_ids=floor_ids,
+                is_entry_door=bool(raw.get("is_entry_door", False)),
             )
         )
     return doors
@@ -1952,6 +1954,7 @@ class ParticleTracker:
         breathing_by_area: Mapping[str, float] | None = None,
         floors: Sequence[Mapping[str, Any]] | None = None,
         stairs: Sequence[Any] | None = None,
+        all_residents_away: bool = False,
         timestamp: float | None = None,
     ) -> list[dict[str, Any]]:
         """Advance the particle filter by one step and return target JSON dicts."""
@@ -1968,6 +1971,10 @@ class ParticleTracker:
             zigbee_links=zigbee_links,
             node_positions=node_positions,
         )
+        if all_residents_away:
+            active_links = [
+                lnk for lnk in active_links if float(lnk.intensity) >= 0.8
+            ]
         width_m, height_m = _resolve_bounds(bounds, rooms, active_links)
         room_polygons = {
             str(r.get("area_id")): r.get("polygon")
@@ -2191,7 +2198,8 @@ class ParticleTracker:
                 )
                 active_plug = self._has_active_plug(area_id, plugs)
                 wasp_confirmed = (
-                    area_id is not None
+                    not all_residents_away
+                    and area_id is not None
                     and not door_passable
                     and (breathing >= self.breathing_threshold or active_plug is not None)
                 )

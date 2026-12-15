@@ -229,7 +229,20 @@ class EchoMapDoorsCountSensor(_EchoMapDiagnosticSensorBase):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return {"doors": _get_discovered_doors(self._hub)}
+        ctx = getattr(self._hub, "discovered_context", None)
+        snapshot = getattr(self._hub, "latest_snapshot", None)
+        if isinstance(ctx, Mapping) and isinstance(ctx.get("entry_door_sensors"), list):
+            entry_doors = list(ctx["entry_door_sensors"])
+        elif isinstance(snapshot, Mapping) and isinstance(
+            snapshot.get("entry_door_sensors"), list
+        ):
+            entry_doors = list(snapshot["entry_door_sensors"])
+        else:
+            entry_doors = []
+        return {
+            "doors": _get_discovered_doors(self._hub),
+            "entry_door_sensors": entry_doors,
+        }
 
 
 class EchoMapUnassignedNodesCountSensor(_EchoMapDiagnosticSensorBase):
@@ -278,9 +291,48 @@ class EchoMapEngineModeSensor(_EchoMapDiagnosticSensorBase):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
+        snapshot = getattr(self._hub, "latest_snapshot", None)
+        ctx = getattr(self._hub, "discovered_context", None)
+
+        raw_people = (
+            snapshot.get("known_people")
+            if isinstance(snapshot, Mapping) and isinstance(snapshot.get("known_people"), list)
+            else (
+                ctx.get("known_people")
+                if isinstance(ctx, Mapping) and isinstance(ctx.get("known_people"), list)
+                else []
+            )
+        )
+        residents_home = [
+            str(p.get("name") or p.get("entity_id") or "").strip()
+            for p in raw_people
+            if isinstance(p, Mapping) and str(p.get("state") or "").strip().lower() == "home"
+        ]
+
+        entry_doors = (
+            list(snapshot.get("entry_door_sensors", []))
+            if isinstance(snapshot, Mapping)
+            and isinstance(snapshot.get("entry_door_sensors"), list)
+            else (
+                list(ctx.get("entry_door_sensors", []))
+                if isinstance(ctx, Mapping)
+                and isinstance(ctx.get("entry_door_sensors"), list)
+                else []
+            )
+        )
+
+        house_status = (
+            str(snapshot.get("house_occupancy_status") or "unknown")
+            if isinstance(snapshot, Mapping)
+            else "unknown"
+        )
+
         return {
             "engine_url": getattr(self._hub, "engine_url", None),
             "connected": bool(getattr(self._hub, "engine_connected", False)),
+            "residents_home": [r for r in residents_home if r],
+            "entry_door_sensors": entry_doors,
+            "house_occupancy_status": house_status,
         }
 
 

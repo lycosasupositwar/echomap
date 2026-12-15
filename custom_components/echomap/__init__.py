@@ -62,9 +62,11 @@ from .const import (
     CONF_CSI_SENSORS,
     CONF_DETERMINISTIC_ENTITIES,
     CONF_ENGINE_URL,
+    CONF_ENTRY_DOOR_SENSORS,
     CONF_EXCLUDED_ENTITIES,
     CONF_POLL_INTERVAL,
     CONF_ROOM_ENTITIES,
+    CONF_TRACKED_PEOPLE,
     DATA_DETERMINISTIC_UNSUB,
     DATA_ENTRIES,
     DATA_FRONTEND_REGISTERED,
@@ -201,6 +203,7 @@ def _build_deterministic_ingest_payload(
     new_state: Any,
     *,
     area_id: str | None = None,
+    is_entry_door: bool | None = None,
 ) -> dict[str, Any] | None:
     if not entity_id or new_state is None:
         return None
@@ -223,6 +226,8 @@ def _build_deterministic_ingest_payload(
             "door_id": eid,
             "is_open": low_state in {"on", "open", "true", "1"},
         }
+        if is_entry_door is not None:
+            door_event["is_entry_door"] = bool(is_entry_door)
         if resolved_area:
             door_event["area_id"] = resolved_area
         return {"door_events": [door_event]}
@@ -294,6 +299,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     manual_rooms = list(entry_options.get(CONF_ROOM_ENTITIES, []) or [])
     manual_det = list(entry_options.get(CONF_DETERMINISTIC_ENTITIES, []) or [])
     manual_csi = list(entry_options.get(CONF_CSI_SENSORS, []) or [])
+    entry_door_sensors = list(entry_options.get(CONF_ENTRY_DOOR_SENSORS, []) or [])
+    tracked_people = list(entry_options.get(CONF_TRACKED_PEOPLE, []) or [])
 
     active_entity_unsubs: list[Callable[[], None]] = []
 
@@ -306,9 +313,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entity_id,
             new_state.state if new_state is not None else None,
         )
-        known_area = hub.get_entity_area(str(entity_id)) if entity_id else None
+        eid_str = str(entity_id) if entity_id else ""
+        known_area = hub.get_entity_area(eid_str) if eid_str else None
         payload = _build_deterministic_ingest_payload(
-            entity_id, new_state, area_id=known_area
+            entity_id,
+            new_state,
+            area_id=known_area,
+            is_entry_door=hub.is_entry_door(eid_str) if eid_str.startswith("binary_sensor.") else None,
         )
         if payload is not None:
             _schedule_nonblocking(hass, hub.async_push_ingest(payload))
@@ -321,6 +332,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         if payload is not None:
             _schedule_nonblocking(hass, hub.async_push_ingest(payload))
+
+    @callback
+    def _on_resident_event(event: Event) -> None:
+        refreshed = hub.refresh_known_people_states()
+        _schedule_nonblocking(hass, hub.async_push_ingest({"known_people": refreshed}))
 
     def _rebind_entity_listeners(context: dict[str, Any]) -> None:
         det_unsubs: list[Callable[[], None]] = domain_data.get(
@@ -353,12 +369,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             active_entity_unsubs.append(csi_unsub)
             unsubs.append(csi_unsub)
 
+        resident_eids = sorted(
+            {
+                str(p.get("entity_id"))
+                for p in (context.get("known_people", []) or [])
+                if isinstance(p, dict) and p.get("entity_id")
+            }
+        )
+        if resident_eids:
+            res_unsub = async_track_state_change_event(
+                hass, resident_eids, _on_resident_event
+            )
+            active_entity_unsubs.append(res_unsub)
+            unsubs.append(res_unsub)
+
     await hub.async_refresh_discovery(
         auto_discover=auto_discover,
         excluded_entities=excluded_entities,
         manual_rooms=manual_rooms,
         manual_deterministic=manual_det,
         manual_csi=manual_csi,
+        entry_door_sensors=entry_door_sensors,
+        tracked_people=tracked_people,
         on_updated=_rebind_entity_listeners,
         push_to_engine=False,
     )
@@ -374,6 +406,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 manual_rooms=manual_rooms,
                 manual_deterministic=manual_det,
                 manual_csi=manual_csi,
+                entry_door_sensors=entry_door_sensors,
+                tracked_people=tracked_people,
                 on_updated=_rebind_entity_listeners,
                 push_to_engine=True,
             )

@@ -26,6 +26,7 @@ from .const import DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 DOOR_DEVICE_CLASSES = frozenset({"door", "opening", "window", "garage_door"})
+ENTRY_DOOR_DEFAULT_DEVICE_CLASSES = frozenset({"door", "garage_door"})
 CSI_KEYWORDS = (
     "csi",
     "ftm",
@@ -856,6 +857,157 @@ def _dedupe_entities(
     return result
 
 
+def _is_echomap_tracker(entity_id: str, platform: str = "") -> bool:
+    low = str(entity_id or "").strip().lower()
+    if low.startswith("device_tracker.echomap_"):
+        return True
+    return str(platform or "").strip().lower() == DOMAIN
+
+
+def _normalize_resident_state(raw_state: Any) -> str:
+    text = str(raw_state or "").strip().lower()
+    if not text or text == "unknown":
+        return "unknown"
+    if text == "unavailable":
+        return "unavailable"
+    if text == "home":
+        return "home"
+    if text == "not_home":
+        return "not_home"
+    # Zone name (e.g., "work", "office") means away from home.
+    return "not_home"
+
+
+def _iso_last_changed(state_obj: Any) -> str | None:
+    lc = getattr(state_obj, "last_changed", None)
+    if lc is None:
+        return None
+    iso_fn = getattr(lc, "isoformat", None)
+    if callable(iso_fn):
+        try:
+            return str(iso_fn())
+        except Exception:
+            return None
+    text = str(lc).strip()
+    return text or None
+
+
+def discover_known_people(
+    hass: Any,
+    *,
+    tracked_people: Iterable[str] = (),
+    excluded_entities: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Discover HA residents (person.* or unattached mobile device_tracker.*)."""
+    excluded_set = _normalize_excluded(excluded_entities)
+    states = getattr(hass, "states", None)
+    get_state = getattr(states, "get", None)
+    async_all = getattr(states, "async_all", None)
+
+    entity_reg = _safe_registry_get(er, hass)
+    platform_by_eid: dict[str, str] = {}
+    if entity_reg is not None:
+        for entry in _iter_entity_registry_entries(entity_reg):
+            eid = str(getattr(entry, "entity_id", "") or "").strip().lower()
+            if eid:
+                platform_by_eid[eid] = str(
+                    getattr(entry, "platform", "") or ""
+                ).strip().lower()
+
+    def _build_person_dict(eid: str, state_obj: Any) -> dict[str, Any]:
+        attrs = getattr(state_obj, "attributes", None) if state_obj is not None else None
+        attrs_map: Mapping[str, Any] = attrs if isinstance(attrs, Mapping) else {}
+        friendly = str(attrs_map.get("friendly_name") or "").strip()
+        if not friendly:
+            obj_id = eid.split(".", 1)[1] if "." in eid else eid
+            friendly = obj_id.replace("_", " ").strip().title() or eid
+        raw_trackers = attrs_map.get("device_trackers")
+        trackers = [
+            str(t).strip()
+            for t in (raw_trackers if isinstance(raw_trackers, (list, tuple)) else ())
+            if str(t).strip() and not _is_echomap_tracker(str(t))
+        ]
+        if eid.lower().startswith("device_tracker.") and not trackers:
+            trackers = [eid]
+        raw_state = getattr(state_obj, "state", None) if state_obj is not None else None
+        return {
+            "id": eid,
+            "entity_id": eid,
+            "name": friendly,
+            "state": _normalize_resident_state(raw_state),
+            "trackers": trackers,
+            "last_changed": _iso_last_changed(state_obj),
+        }
+
+    explicit = _dedupe_entities(tracked_people, excluded_set)
+    if explicit:
+        results: list[dict[str, Any]] = []
+        for eid in explicit:
+            low = eid.lower()
+            plat = platform_by_eid.get(low, "")
+            if _is_echomap_tracker(eid, plat):
+                continue
+            st_obj = get_state(eid) if callable(get_state) else None
+            results.append(_build_person_dict(eid, st_obj))
+        return results
+
+    if not callable(async_all):
+        return []
+    try:
+        all_states = list(async_all() or ())
+    except Exception:
+        all_states = []
+
+    people: list[dict[str, Any]] = []
+    claimed_trackers: set[str] = set()
+    tracker_states: list[Any] = []
+
+    for st_obj in all_states:
+        eid = str(getattr(st_obj, "entity_id", "") or "").strip()
+        if not eid:
+            continue
+        low = eid.lower()
+        if low in excluded_set:
+            continue
+        attrs = getattr(st_obj, "attributes", None)
+        attrs_map: Mapping[str, Any] = attrs if isinstance(attrs, Mapping) else {}
+        plat = platform_by_eid.get(low) or str(attrs_map.get("platform") or "").strip().lower()
+        if _is_echomap_tracker(eid, plat):
+            continue
+
+        if low.startswith("person."):
+            raw_trackers = attrs_map.get("device_trackers")
+            valid_trackers = [
+                str(t).strip()
+                for t in (raw_trackers if isinstance(raw_trackers, (list, tuple)) else ())
+                if str(t).strip()
+                and not _is_echomap_tracker(
+                    str(t), platform_by_eid.get(str(t).strip().lower(), "")
+                )
+            ]
+            # Ignore technical person.* accounts that have no tracker associated.
+            if not valid_trackers:
+                continue
+            for t in valid_trackers:
+                claimed_trackers.add(t.lower())
+            people.append(_build_person_dict(eid, st_obj))
+        elif low.startswith("device_tracker."):
+            tracker_states.append((eid, st_obj, attrs_map, plat))
+
+    # Fallback on unattached mobile device_tracker.* entities.
+    for eid, st_obj, attrs_map, plat in tracker_states:
+        if eid.lower() in claimed_trackers:
+            continue
+        source_type = str(attrs_map.get("source_type") or "").strip().lower()
+        is_mobile = source_type in {"gps", "bluetooth", "bluetooth_le"} or plat == "mobile_app"
+        if not is_mobile:
+            continue
+        people.append(_build_person_dict(eid, st_obj))
+
+    people.sort(key=lambda item: item["entity_id"].lower())
+    return people
+
+
 def merge_discovery_with_options(
     discovered: Mapping[str, Any] | None,
     *,
@@ -864,6 +1016,9 @@ def merge_discovery_with_options(
     manual_rooms: Iterable[str] = (),
     manual_deterministic: Iterable[str] = (),
     manual_csi: Iterable[str] = (),
+    entry_door_sensors: Iterable[str] = (),
+    tracked_people: Iterable[str] = (),
+    known_people: Iterable[Mapping[str, Any]] | None = None,
     zigbee_nodes: Iterable[Any] | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge auto-discovered HA context with manual options while respecting exclusions."""
@@ -901,6 +1056,37 @@ def merge_discovery_with_options(
         if isinstance(item, Mapping)
         and str(item.get("entity_id") or "").strip().lower() not in excluded_set
     ]
+    explicit_entry_doors = _dedupe_entities(entry_door_sensors, excluded_set)
+    explicit_entry_set = {eid.lower() for eid in explicit_entry_doors}
+    door_by_lower = {
+        str(item.get("entity_id") or "").strip().lower(): item for item in door_sensors
+    }
+
+    if explicit_entry_doors:
+        resolved_entry_doors = list(explicit_entry_doors)
+        for eid in explicit_entry_doors:
+            if eid.lower() not in door_by_lower:
+                new_door = {
+                    "entity_id": eid,
+                    "area_id": None,
+                    "floor_id": None,
+                    "device_class": "door",
+                    "is_entry_door": True,
+                }
+                door_sensors.append(new_door)
+                door_by_lower[eid.lower()] = new_door
+        for item in door_sensors:
+            eid_low = str(item.get("entity_id") or "").strip().lower()
+            item["is_entry_door"] = eid_low in explicit_entry_set
+    else:
+        resolved_entry_doors = []
+        for item in door_sensors:
+            dc = str(item.get("device_class") or "").strip().lower()
+            is_entry = dc in ENTRY_DOOR_DEFAULT_DEVICE_CLASSES
+            item["is_entry_door"] = is_entry
+            if is_entry and item.get("entity_id"):
+                resolved_entry_doors.append(str(item["entity_id"]))
+
     power_sensors = [
         dict(item)
         for item in (disc.get("power_sensors", []) if isinstance(disc.get("power_sensors"), list) else [])
@@ -919,6 +1105,7 @@ def merge_discovery_with_options(
             *[str(item.get("entity_id") or "") for item in door_sensors],
             *[str(item.get("entity_id") or "") for item in power_sensors],
             *manual_deterministic,
+            *resolved_entry_doors,
         ],
         excluded_set,
     )
@@ -1047,6 +1234,8 @@ def merge_discovery_with_options(
         "nodes": final_nodes,
         "deterministic_entities": det_ids,
         "csi_sensors": csi_ids,
+        "entry_door_sensors": sorted(set(resolved_entry_doors)),
+        "known_people": [dict(p) for p in (known_people or ()) if isinstance(p, Mapping)],
         "entity_areas": entity_areas,
         "entity_floors": entity_floors,
         "area_floors": area_floors,

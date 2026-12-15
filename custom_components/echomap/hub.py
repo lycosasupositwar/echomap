@@ -22,6 +22,7 @@ from .const import (
 from .discovery import (
     async_discover_ha_context,
     deduplicate_nodes_with_zigbee,
+    discover_known_people,
     merge_discovery_with_options,
 )
 from .zigbee_topology import resolve_lqi_matrix_by_device_name
@@ -410,6 +411,39 @@ class EchoMapHub:
         self._engine_mode: str = "offline"
         self._state_listeners: set[Callable[[], None]] = set()
         self._zigbee_nodes: list[Any] = []
+        self._entry_door_sensors: list[str] = []
+        self._entry_door_set: set[str] = set()
+        self._known_people: list[dict[str, Any]] = []
+        self._tracked_people_opt: list[str] = []
+        self._excluded_entities_opt: list[str] = []
+
+    @property
+    def known_people(self) -> list[dict[str, Any]]:
+        """Return the discovered/configured HA residents."""
+        return [dict(p) for p in self._known_people]
+
+    @property
+    def entry_door_sensors(self) -> list[str]:
+        """Return the resolved entry door sensor entity_ids."""
+        return list(self._entry_door_sensors)
+
+    def is_entry_door(self, entity_id: str) -> bool:
+        """Return True if entity_id is configured/resolved as an entry door."""
+        if not entity_id:
+            return False
+        return str(entity_id).strip().lower() in self._entry_door_set
+
+    def refresh_known_people_states(self) -> list[dict[str, Any]]:
+        """Re-read live states for known_people from hass.states."""
+        people = discover_known_people(
+            self._hass,
+            tracked_people=self._tracked_people_opt,
+            excluded_entities=self._excluded_entities_opt,
+        )
+        self._known_people = people
+        if self._discovered_context is not None:
+            self._discovered_context["known_people"] = [dict(p) for p in people]
+        return [dict(p) for p in people]
 
     @property
     def engine_connected(self) -> bool:
@@ -1027,6 +1061,14 @@ class EchoMapHub:
         if isinstance(nodes, list) and nodes:
             payload["nodes"] = [dict(n) for n in nodes if isinstance(n, Mapping)]
 
+        entry_doors = ctx.get("entry_door_sensors", [])
+        if isinstance(entry_doors, list):
+            payload["entry_door_sensors"] = [str(e) for e in entry_doors if str(e).strip()]
+
+        refreshed_people = self.refresh_known_people_states()
+        if refreshed_people or self._tracked_people_opt:
+            payload["known_people"] = refreshed_people
+
         states = getattr(self._hass, "states", None)
         get_state = getattr(states, "get", None)
         if callable(get_state):
@@ -1046,6 +1088,7 @@ class EchoMapHub:
                     door_item: dict[str, Any] = {
                         "door_id": str(eid),
                         "is_open": low_state in {"on", "open", "true", "1"},
+                        "is_entry_door": self.is_entry_door(str(eid)),
                     }
                     area_id = self.get_entity_area(str(eid))
                     if area_id:
@@ -1108,16 +1151,29 @@ class EchoMapHub:
         manual_rooms: Iterable[str] = (),
         manual_deterministic: Iterable[str] = (),
         manual_csi: Iterable[str] = (),
+        entry_door_sensors: Iterable[str] = (),
+        tracked_people: Iterable[str] = (),
         on_updated: Callable[[dict[str, Any]], Any] | None = None,
         push_to_engine: bool = True,
     ) -> dict[str, Any]:
         """Discover HA context, merge with options, notify callbacks, and push to engine."""
+        self._tracked_people_opt = [
+            str(e).strip() for e in tracked_people if str(e or "").strip()
+        ]
+        self._excluded_entities_opt = [
+            str(e).strip() for e in (excluded_entities or ()) if str(e or "").strip()
+        ]
         discovered = (
             await async_discover_ha_context(
                 self._hass, excluded_entities=excluded_entities
             )
             if auto_discover
             else {}
+        )
+        known_people = discover_known_people(
+            self._hass,
+            tracked_people=self._tracked_people_opt,
+            excluded_entities=excluded_entities,
         )
         merged = merge_discovery_with_options(
             discovered,
@@ -1126,12 +1182,18 @@ class EchoMapHub:
             manual_rooms=manual_rooms,
             manual_deterministic=manual_deterministic,
             manual_csi=manual_csi,
+            entry_door_sensors=entry_door_sensors,
+            tracked_people=self._tracked_people_opt,
+            known_people=known_people,
             zigbee_nodes=self._zigbee_nodes if self._zigbee_nodes else None,
         )
         self._discovered_context = merged
         self._entity_areas = dict(merged.get("entity_areas", {}))
         self._entity_floors = dict(merged.get("entity_floors", {}))
         self._area_floors = dict(merged.get("area_floors", {}))
+        self._entry_door_sensors = list(merged.get("entry_door_sensors", []))
+        self._entry_door_set = {eid.lower() for eid in self._entry_door_sensors}
+        self._known_people = [dict(p) for p in merged.get("known_people", [])]
 
         if callable(on_updated):
             on_updated(merged)

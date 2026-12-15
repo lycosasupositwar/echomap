@@ -106,9 +106,11 @@ from .const import (
     CONF_CSI_SENSORS,
     CONF_DETERMINISTIC_ENTITIES,
     CONF_ENGINE_URL,
+    CONF_ENTRY_DOOR_SENSORS,
     CONF_EXCLUDED_ENTITIES,
     CONF_POLL_INTERVAL,
     CONF_ROOM_ENTITIES,
+    CONF_TRACKED_PEOPLE,
     DEFAULT_AUTO_DISCOVER,
     DEFAULT_ENGINE_URL,
     DEFAULT_POLL_INTERVAL_SECONDS,
@@ -176,8 +178,12 @@ def _build_user_schema(default_url: str, default_interval: float) -> Any:
     )
 
 
-def _entity_selector_field() -> Any:
+def _entity_selector_field(domain: str | list[str] | None = None) -> Any:
     if selector is not None:
+        if domain is not None:
+            return selector.EntitySelector(
+                selector.EntitySelectorConfig(domain=domain, multiple=True)
+            )
         return selector.EntitySelector(selector.EntitySelectorConfig(multiple=True))
     return list
 
@@ -194,6 +200,10 @@ def _build_options_schema(options: dict[str, Any], data: dict[str, Any]) -> Any:
     default_rooms = _normalize_entity_list(options.get(CONF_ROOM_ENTITIES, []))
     default_det = _normalize_entity_list(options.get(CONF_DETERMINISTIC_ENTITIES, []))
     default_csi = _normalize_entity_list(options.get(CONF_CSI_SENSORS, []))
+    default_entry_doors = _normalize_entity_list(
+        options.get(CONF_ENTRY_DOOR_SENSORS, [])
+    )
+    default_people = _normalize_entity_list(options.get(CONF_TRACKED_PEOPLE, []))
 
     if vol is None:
         return {
@@ -203,9 +213,13 @@ def _build_options_schema(options: dict[str, Any], data: dict[str, Any]) -> Any:
             CONF_ROOM_ENTITIES: default_rooms,
             CONF_DETERMINISTIC_ENTITIES: default_det,
             CONF_CSI_SENSORS: default_csi,
+            CONF_ENTRY_DOOR_SENSORS: default_entry_doors,
+            CONF_TRACKED_PEOPLE: default_people,
         }
 
     entity_sel = _entity_selector_field()
+    entry_door_sel = _entity_selector_field("binary_sensor")
+    people_sel = _entity_selector_field(["person", "device_tracker"])
     return vol.Schema(
         {
             vol.Required(CONF_POLL_INTERVAL, default=default_interval): vol.Coerce(
@@ -218,6 +232,10 @@ def _build_options_schema(options: dict[str, Any], data: dict[str, Any]) -> Any:
                 CONF_DETERMINISTIC_ENTITIES, default=default_det
             ): entity_sel,
             vol.Optional(CONF_CSI_SENSORS, default=default_csi): entity_sel,
+            vol.Optional(
+                CONF_ENTRY_DOOR_SENSORS, default=default_entry_doors
+            ): entry_door_sel,
+            vol.Optional(CONF_TRACKED_PEOPLE, default=default_people): people_sel,
         }
     )
 
@@ -321,6 +339,12 @@ class EchoMapOptionsFlow(config_entries.OptionsFlow):
                         ),
                         CONF_CSI_SENSORS: _normalize_entity_list(
                             user_input.get(CONF_CSI_SENSORS)
+                        ),
+                        CONF_ENTRY_DOOR_SENSORS: _normalize_entity_list(
+                            user_input.get(CONF_ENTRY_DOOR_SENSORS)
+                        ),
+                        CONF_TRACKED_PEOPLE: _normalize_entity_list(
+                            user_input.get(CONF_TRACKED_PEOPLE)
                         ),
                     },
                 )

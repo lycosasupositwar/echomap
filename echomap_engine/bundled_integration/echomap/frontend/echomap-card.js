@@ -180,6 +180,59 @@ const CARD_STYLES = `
     background: rgba(3, 169, 244, 0.16);
     color: var(--echomap-accent);
   }
+  .residents-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 16px;
+    border-bottom: 1px solid var(--divider-color, rgba(127, 127, 127, 0.2));
+    flex-wrap: wrap;
+  }
+  .residents-bar[hidden] {
+    display: none;
+  }
+  .resident-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    border: 1px solid var(--divider-color, rgba(127, 127, 127, 0.3));
+    color: var(--secondary-text-color, #6b7280);
+  }
+  .resident-pill.home {
+    border-color: var(--echomap-live);
+    color: var(--primary-text-color, #111827);
+    background: rgba(34, 197, 94, 0.1);
+  }
+  .resident-pill.not_home {
+    opacity: 0.72;
+  }
+  .resident-pill.unknown {
+    opacity: 0.6;
+    border-style: dashed;
+  }
+  .resident-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--secondary-text-color, #9ca3af);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.65rem;
+    font-weight: 700;
+  }
+  .resident-pill.home .resident-dot {
+    background: var(--echomap-live);
+  }
+  .resident-pill.unknown .resident-dot {
+    background: transparent;
+    width: auto;
+    height: auto;
+  }
   .canvas-wrap {
     padding: 10px 14px 14px;
   }
@@ -752,6 +805,10 @@ class EchoMapCard extends HTMLElement {
     );
     header.append(titleGroup, controls);
 
+    this._residentsBarEl = document.createElement("div");
+    this._residentsBarEl.className = "residents-bar";
+    this._residentsBarEl.hidden = true;
+
     this._floorBarEl = document.createElement("div");
     this._floorBarEl.className = "floor-bar";
     this._floorBarEl.hidden = true;
@@ -810,6 +867,7 @@ class EchoMapCard extends HTMLElement {
 
     card.append(
       header,
+      this._residentsBarEl,
       this._floorBarEl,
       canvasWrap,
       this._editPanelEl,
@@ -1562,6 +1620,47 @@ class EchoMapCard extends HTMLElement {
     } else {
       this._noticeEl.hidden = true;
     }
+
+    this._renderResidentsBar();
+  }
+
+  _renderResidentsBar() {
+    if (!this._residentsBarEl) {
+      return;
+    }
+    const snap = this._snapshot || {};
+    const people = Array.isArray(snap.known_people) ? snap.known_people : [];
+    this._residentsBarEl.replaceChildren();
+    if (people.length === 0) {
+      this._residentsBarEl.hidden = true;
+      return;
+    }
+    this._residentsBarEl.hidden = false;
+    for (const person of people) {
+      if (!person || typeof person !== "object") {
+        continue;
+      }
+      const rawState = String(person.state || "unknown").toLowerCase();
+      const stateCls =
+        rawState === "home"
+          ? "home"
+          : rawState === "not_home"
+            ? "not_home"
+            : "unknown";
+      const pill = document.createElement("span");
+      pill.className = `resident-pill ${stateCls}`;
+      const dot = document.createElement("span");
+      dot.className = "resident-dot";
+      if (stateCls === "unknown") {
+        dot.textContent = "?";
+      }
+      const label = document.createElement("span");
+      label.textContent = String(
+        person.name || person.entity_id || person.id || ""
+      );
+      pill.append(dot, label);
+      this._residentsBarEl.appendChild(pill);
+    }
   }
 
   _renderFloorBar() {
@@ -2058,16 +2157,25 @@ class EchoMapCard extends HTMLElement {
         targetsLayer.appendChild(group);
       }
 
+      const displayName =
+        target && target.display_name
+          ? String(target.display_name).trim()
+          : tid;
       group.style.transform = `translate(${x}px, ${y}px)`;
       group.setAttribute("data-detected-by", sensors.join(","));
       const [titleEl, halo, pulse, dot, label, sensorLabel] = group.children;
       if (titleEl) {
         titleEl.textContent =
-          sensors.length > 0 ? `${tid} • ${sensors.join(", ")}` : tid;
+          sensors.length > 0
+            ? `${displayName} • ${sensors.join(", ")}`
+            : displayName;
       }
       halo.setAttribute("r", String(accuracy));
       pulse.style.display = state === "moving" ? "" : "none";
       dot.setAttribute("class", `target-dot ${state}`);
+      if (label) {
+        label.textContent = displayName;
+      }
       if (label && sensorLabel) {
         if (sensors.length > 0) {
           label.setAttribute("y", "-0.44");
@@ -2487,15 +2595,24 @@ class EchoMapCard extends HTMLElement {
         const accuracy = Math.max(0.2, Number(target.accuracy_m) || 0.6);
         const state = target.state === "static" ? "static" : "moving";
         const sensors = this._getTargetSensors(target);
+        const displayName =
+          target && target.display_name
+            ? String(target.display_name).trim()
+            : tid;
         group.style.transform = `translate(${x}px, ${y}px)`;
-        const [titleEl, halo, pulse, dot] = group.children;
+        const [titleEl, halo, pulse, dot, label] = group.children;
         if (titleEl) {
           titleEl.textContent =
-            sensors.length > 0 ? `${tid} • ${sensors.join(", ")}` : tid;
+            sensors.length > 0
+              ? `${displayName} • ${sensors.join(", ")}`
+              : displayName;
         }
         halo.setAttribute("r", String(accuracy));
         pulse.style.display = state === "moving" ? "" : "none";
         dot.setAttribute("class", `target-dot ${state}`);
+        if (label) {
+          label.textContent = displayName;
+        }
       }
       for (const [tid, group] of existing.entries()) {
         if (!activeIds.has(tid)) {
