@@ -115,6 +115,9 @@ def test_demo_simulator_produces_valid_moving_snapshots() -> None:
         "rooms",
         "inferred_walls",
         "targets",
+        "known_people",
+        "entry_door_sensors",
+        "house_occupancy_status",
     }
     assert len(last["floors"]) == 3
     assert len(last["stairs"]) == 2
@@ -135,6 +138,9 @@ def test_demo_simulator_produces_valid_moving_snapshots() -> None:
             "trail",
             "detected_by",
             "primary_sensor",
+            "display_name",
+            "identity_id",
+            "identity_source",
         }
         assert target["state"] in {"moving", "static"}
         assert len(target["trail"]) >= 2
@@ -264,6 +270,9 @@ def test_websocket_subscribe_map_streams_from_engine_and_cleans_up(
                     "rooms",
                     "inferred_walls",
                     "targets",
+                    "known_people",
+                    "entry_door_sensors",
+                    "house_occupancy_status",
                 }
 
             # Unsubscribing cleans up the polling task.

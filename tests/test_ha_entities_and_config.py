@@ -32,9 +32,11 @@ from custom_components.echomap.const import (
     CONF_CSI_SENSORS,
     CONF_DETERMINISTIC_ENTITIES,
     CONF_ENGINE_URL,
+    CONF_ENTRY_DOOR_SENSORS,
     CONF_EXCLUDED_ENTITIES,
     CONF_POLL_INTERVAL,
     CONF_ROOM_ENTITIES,
+    CONF_TRACKED_PEOPLE,
     DATA_DETERMINISTIC_UNSUB,
     DATA_ENTRIES,
     DATA_FRONTEND_REGISTERED,
@@ -265,6 +267,8 @@ def test_options_flow_init_validation_and_normalization() -> None:
                 "switch.tv_plug",
             ],
             CONF_CSI_SENSORS: ["sensor.esp32_1"],
+            CONF_ENTRY_DOOR_SENSORS: [],
+            CONF_TRACKED_PEOPLE: [],
         }
 
     asyncio.run(_run())
@@ -415,6 +419,9 @@ def test_device_tracker_and_binary_sensor_updates(tmp_path: Path) -> None:
         assert p1.location_name == "home"
         assert p1.extra_state_attributes == {
             "target_id": "person_1",
+            "display_name": None,
+            "identity_id": None,
+            "identity_source": None,
             "x": 2.4,
             "y": 1.8,
             "z": 0.0,
@@ -629,6 +636,8 @@ def test_hassfest_manifest_translations_and_bundle_parity() -> None:
         CONF_ROOM_ENTITIES,
         CONF_DETERMINISTIC_ENTITIES,
         CONF_CSI_SENSORS,
+        CONF_ENTRY_DOOR_SENSORS,
+        CONF_TRACKED_PEOPLE,
     }
 
     referenced_errors = set(
