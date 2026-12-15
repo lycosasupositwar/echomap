@@ -1411,3 +1411,89 @@ def test_zigbee2mqtt_bridge_and_stale_nspanel_layout_overrides_scrubbed(monkeypa
     )
     snap_node_ids = [n["id"] for n in snap["nodes"]]
     assert snap_node_ids == ["Prise Salon"]
+
+
+def test_server_layout_overrides_scrub_persisted_nspanel_and_bridge(tmp_path) -> None:
+    import json
+    from echomap_engine.server import apply_layout_overrides, load_layout_overrides
+
+    overrides_path = tmp_path / "layout_overrides.json"
+    overrides_path.write_text(
+        json.dumps(
+            {
+                "nodes": [
+                    {"id": "sensor.nspanel_temperature", "x": 1.0, "y": 1.0},
+                    {"id": "Zigbee2MQTT Bridge", "x": 2.0, "y": 1.0},
+                    {"id": "Prise Salon", "x": 3.0, "y": 2.0},
+                ],
+                "node_positions": {
+                    "sensor.nspanel_rssi": {"x": 1.0, "y": 1.0},
+                    "Zigbee2MQTT Bridge": {"x": 2.0, "y": 1.0},
+                    "Prise Salon": {"x": 3.5, "y": 2.5},
+                },
+                "node_floor_overrides": {
+                    "sensor.nspanel_blueprint": "rdc",
+                    "Zigbee2MQTT Bridge": "rdc",
+                    "Prise Salon": "rdc",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_layout_overrides(overrides_path)
+    assert [n["id"] for n in loaded["nodes"]] == ["Prise Salon"]
+    assert list(loaded["node_positions"].keys()) == ["Prise Salon"]
+    assert list(loaded["node_floor_overrides"].keys()) == ["Prise Salon"]
+
+    applied = apply_layout_overrides({"nodes": [{"id": "Prise Salon", "x": 0.0, "y": 0.0}]}, loaded)
+    assert [n["id"] for n in applied["nodes"]] == ["Prise Salon"]
+    assert applied["nodes"][0]["x"] == 3.5
+
+
+def test_hub_apply_overrides_never_resurrects_nspanel_and_radiator_switches_filtered(monkeypatch) -> None:
+    from types import SimpleNamespace
+    import custom_components.echomap.discovery as disc
+    from custom_components.echomap.hub import EchoMapHub
+
+    area_reg = _FakeAreaRegistry([("salon", "Salon"), ("garage", "Garage")])
+    area_reg._areas["salon"].floor_id = "rdc"
+    area_reg._areas["garage"].floor_id = "cave"
+    dev_reg = SimpleNamespace(
+        async_get=lambda did: {
+            "dev_rad": SimpleNamespace(id="dev_rad", name="Radiateur Salon", area_id="salon", floor_id=None),
+            "dev_gar": SimpleNamespace(id="dev_gar", name="Porte_garage", area_id="garage", floor_id=None),
+            "dev_plug": SimpleNamespace(id="dev_plug", name="Prise Salon", area_id="salon", floor_id=None),
+        }.get(did)
+    )
+    ent_reg = _FakeEntityRegistry(
+        [
+            SimpleNamespace(entity_id="switch.radiateur_salon_scale_protection", platform="mqtt", device_id="dev_rad", area_id=None, device_class=""),
+            SimpleNamespace(entity_id="switch.porte_garage_trigger", platform="mqtt", device_id="dev_gar", area_id=None, device_class=""),
+            SimpleNamespace(entity_id="sensor.prise_salon_power", platform="mqtt", device_id="dev_plug", area_id=None, device_class="power", unit_of_measurement="W"),
+        ]
+    )
+    states = _FakeStatesManager(
+        [
+            _FakeState("switch.radiateur_salon_scale_protection", "off"),
+            _FakeState("switch.porte_garage_trigger", "off"),
+            _FakeState("sensor.prise_salon_power", "25.0", {"unit_of_measurement": "W", "device_class": "power"}),
+        ]
+    )
+    monkeypatch.setattr(disc, "er", SimpleNamespace(async_get=lambda _h: ent_reg))
+    monkeypatch.setattr(disc, "ar", SimpleNamespace(async_get=lambda _h: area_reg))
+    monkeypatch.setattr(disc, "dr", SimpleNamespace(async_get=lambda _h: dev_reg))
+
+    ctx = asyncio.run(disc.async_discover_ha_context(SimpleNamespace(states=states)))
+    assert [n["id"] for n in ctx["nodes"]] == ["Prise Salon"]
+
+    hub = EchoMapHub(SimpleNamespace(states=states, bus=SimpleNamespace(async_fire=lambda *a, **k: None)))
+    hub._layout_overrides = {
+        "node_positions": {
+            "sensor.nspanel_temperature": {"x": 1.0, "y": 1.0},
+            "stale_removed_node": {"x": 2.0, "y": 2.0},
+            "Prise Salon": {"x": 4.2, "y": 3.1},
+        }
+    }
+    merged = hub.ingest_snapshot({"mode": "live", "nodes": [{"id": "Prise Salon", "x": 1.0, "y": 1.0}]})
+    assert [n["id"] for n in merged["nodes"]] == ["Prise Salon"]
+    assert merged["nodes"][0]["x"] == 4.2
