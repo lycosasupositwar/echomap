@@ -1584,12 +1584,14 @@ class LiveIngestionPipeline:
                 for r in self._rooms
                 if r.get("area_id")
             }
+            incoming_ids: set[str] = set()
             for raw_node in payload["nodes"]:
                 if not isinstance(raw_node, Mapping):
                     continue
                 nid = str(raw_node.get("id") or raw_node.get("entity_id") or "").strip()
                 if not nid:
                     continue
+                incoming_ids.add(nid)
                 raw_area = raw_node.get("area_id")
                 area_id = str(raw_area).strip() if raw_area else None
                 self._ha_node_areas[nid] = area_id
@@ -1604,6 +1606,14 @@ class LiveIngestionPipeline:
                 if fid is None and area_id:
                     fid = room_floor_by_area.get(area_id)
                 self._ha_node_floors[nid] = fid
+            removed_ids = set(self._ha_node_meta.keys()) - incoming_ids
+            if removed_ids:
+                for rid in removed_ids:
+                    self._ha_node_areas.pop(rid, None)
+                    self._ha_node_floors.pop(rid, None)
+                    self._ha_node_meta.pop(rid, None)
+                    self._latest_csi.pop(rid, None)
+                self._tracker.reset()
             topology_dirty = True
 
         if "csi_samples" in payload:

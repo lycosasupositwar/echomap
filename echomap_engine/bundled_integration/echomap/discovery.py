@@ -418,6 +418,8 @@ def _is_valid_csi_sensor(item: Mapping[str, Any]) -> bool:
         return False
     if str(item.get("device_class") or "") in EXCLUDED_CSI_DEVICE_CLASSES:
         return False
+    if str(item.get("unit_of_measurement") or "").strip().lower() in {"°c", "°f"}:
+        return False
     if _contains_any_keyword(
         (
             entity_id,

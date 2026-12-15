@@ -633,15 +633,12 @@ def find_area_for_point(
         same_floor = [
             r for r in rooms if isinstance(r, Mapping) and r.get("floor_id") == floor_id
         ]
+        candidate_groups: tuple[Sequence[Mapping[str, Any]], ...] = (same_floor,)
+    else:
         unassigned_rooms = [
             r for r in rooms if isinstance(r, Mapping) and not r.get("floor_id")
         ]
-        candidate_groups: tuple[Sequence[Mapping[str, Any]], ...] = (
-            same_floor,
-            unassigned_rooms,
-        )
-    else:
-        candidate_groups = (rooms,)
+        candidate_groups = (unassigned_rooms,)
 
     pt = np.asarray([[float(x), float(y)]], dtype=np.float64)
     for group in candidate_groups:
