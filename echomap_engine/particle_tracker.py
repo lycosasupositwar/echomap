@@ -21,6 +21,25 @@ class RadioLink:
     intensity: float
     kind: str = "csi"
     breathing_energy: float = 0.0
+    floor_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StairPortal:
+    """Staircase portal allowing controlled transitions between two floors."""
+
+    stair_id: str
+    x: float
+    y: float
+    from_floor: str
+    to_floor: str
+    radius_m: float = 1.2
+
+    def connects(self, floor_a: str | None, floor_b: str | None) -> bool:
+        """Return True if this portal connects floor_a and floor_b in either direction."""
+        if not floor_a or not floor_b or floor_a == floor_b:
+            return False
+        return {floor_a, floor_b} == {self.from_floor, self.to_floor}
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +54,8 @@ class DoorEvent:
     position: tuple[float, float] | None = None
     area_ids: tuple[str, ...] = ()
     radius_m: float = 1.0
+    floor_id: str | None = None
+    floor_ids: tuple[str, ...] = ()
 
     def is_passable(self, timestamp: float | None, grace_s: float = 30.0) -> bool:
         """Return True if the door is open or was opened within grace_s seconds."""
@@ -69,6 +90,7 @@ class _WallSegment:
     node_pair: tuple[str, str] | None
     door_id: str | None
     area_ids: tuple[str, ...]
+    floor_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -81,6 +103,7 @@ class _ObservationCluster:
     area_id: str | None
     has_zigbee: bool
     has_csi: bool
+    floor_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -97,6 +120,8 @@ class _TargetTrack:
     area_id: str | None
     last_update_ts: float
     last_active_ts: float
+    z: float = 0.0
+    floor_id: str | None = None
     ema_speed_mps: float = 0.0
     trail: deque[tuple[float, float, float]] = field(default_factory=deque)
 
@@ -146,6 +171,69 @@ def _normalize_node_positions(
     return result
 
 
+def _normalize_node_floors(
+    node_positions: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+) -> dict[str, str | None]:
+    if not node_positions:
+        return {}
+    floors: dict[str, str | None] = {}
+    if isinstance(node_positions, Mapping):
+        for nid, raw_pos in node_positions.items():
+            nid_str = str(nid).strip()
+            if not nid_str:
+                continue
+            if isinstance(raw_pos, Mapping):
+                raw_fid = raw_pos.get("floor_id")
+                floors[nid_str] = str(raw_fid).strip() if raw_fid else None
+        return floors
+
+    for entry in node_positions:
+        if not isinstance(entry, Mapping):
+            continue
+        nid = str(entry.get("id", "")).strip()
+        if not nid:
+            continue
+        raw_fid = entry.get("floor_id")
+        floors[nid] = str(raw_fid).strip() if raw_fid else None
+    return floors
+
+
+def _normalize_stairs(stairs: Sequence[Any] | None) -> list[StairPortal]:
+    if not stairs:
+        return []
+    portals: list[StairPortal] = []
+    for idx, raw in enumerate(stairs):
+        if isinstance(raw, StairPortal):
+            portals.append(raw)
+            continue
+        if not isinstance(raw, Mapping):
+            continue
+        from_floor = str(raw.get("from_floor") or "").strip()
+        to_floor = str(raw.get("to_floor") or "").strip()
+        if not from_floor or not to_floor:
+            continue
+        pt = _as_point2d(raw)
+        if pt is None:
+            continue
+        try:
+            radius_m = float(raw.get("radius_m", 1.2))
+        except (TypeError, ValueError):
+            radius_m = 1.2
+        if not math.isfinite(radius_m) or radius_m <= 0.0:
+            radius_m = 1.2
+        portals.append(
+            StairPortal(
+                stair_id=str(raw.get("id") or raw.get("stair_id") or f"stair_{idx}").strip(),
+                x=pt[0],
+                y=pt[1],
+                from_floor=from_floor,
+                to_floor=to_floor,
+                radius_m=max(0.1, radius_m),
+            )
+        )
+    return portals
+
+
 def _normalize_walls(inferred_walls: Sequence[Any] | None) -> list[_WallSegment]:
     if not inferred_walls:
         return []
@@ -167,6 +255,8 @@ def _normalize_walls(inferred_walls: Sequence[Any] | None) -> list[_WallSegment]
             door_id = str(door_id_raw) if door_id_raw is not None else None
             raw_areas = wall.get("area_ids", wall.get("areas", ()))
             area_ids = tuple(str(a) for a in raw_areas if str(a).strip())
+            raw_floor = wall.get("floor_id")
+            floor_id = str(raw_floor).strip() if raw_floor else None
             walls.append(
                 _WallSegment(
                     wall_id=wall_id,
@@ -177,6 +267,7 @@ def _normalize_walls(inferred_walls: Sequence[Any] | None) -> list[_WallSegment]
                     node_pair=node_pair,
                     door_id=door_id,
                     area_ids=area_ids,
+                    floor_id=floor_id,
                 )
             )
             continue
@@ -193,6 +284,8 @@ def _normalize_walls(inferred_walls: Sequence[Any] | None) -> list[_WallSegment]
         )
         raw_areas = getattr(wall, "area_ids", ())
         area_ids = tuple(str(a) for a in raw_areas if str(a).strip())
+        raw_floor = getattr(wall, "floor_id", None)
+        floor_id = str(raw_floor).strip() if raw_floor else None
         walls.append(
             _WallSegment(
                 wall_id=str(getattr(wall, "wall_id", f"wall_{idx}")),
@@ -207,6 +300,7 @@ def _normalize_walls(inferred_walls: Sequence[Any] | None) -> list[_WallSegment]
                     else None
                 ),
                 area_ids=area_ids,
+                floor_id=floor_id,
             )
         )
     return walls
@@ -246,9 +340,21 @@ def _normalize_doors(door_events: Sequence[Any] | None) -> list[DoorEvent]:
 
         raw_areas = raw.get("area_ids", raw.get("areas", ()))
         if isinstance(raw_areas, str):
-            area_ids = (raw_areas,) if raw_areas.strip() else ()
+            area_ids = (raw_areas.strip(),) if raw_areas.strip() else ()
         else:
             area_ids = tuple(str(a).strip() for a in raw_areas if str(a).strip())
+        if not area_ids and raw.get("area_id"):
+            single_area = str(raw.get("area_id")).strip()
+            if single_area:
+                area_ids = (single_area,)
+
+        raw_floor = raw.get("floor_id")
+        floor_id = str(raw_floor).strip() if raw_floor else None
+        raw_floors = raw.get("floor_ids", raw.get("floors", ()))
+        if isinstance(raw_floors, str):
+            floor_ids = (raw_floors.strip(),) if raw_floors.strip() else ()
+        else:
+            floor_ids = tuple(str(f).strip() for f in raw_floors if str(f).strip())
 
         wall_id_raw = raw.get("wall_id")
         wall_id = str(wall_id_raw) if wall_id_raw is not None else None
@@ -262,6 +368,8 @@ def _normalize_doors(door_events: Sequence[Any] | None) -> list[DoorEvent]:
                 position=_as_point2d(raw.get("position")),
                 area_ids=area_ids,
                 radius_m=float(raw.get("radius_m", 1.0)),
+                floor_id=floor_id,
+                floor_ids=floor_ids,
             )
         )
     return doors
@@ -511,29 +619,73 @@ def find_area_for_point(
     rooms: Sequence[Mapping[str, Any]] | None,
     *,
     boundary_fallback_m: float = 0.15,
+    floor_id: str | None = None,
 ) -> str | None:
-    """Return the area_id whose polygon contains (x, y), or None."""
+    """Return the area_id whose polygon contains (x, y) on the matching floor, or None."""
     if not rooms:
         return None
-    pt = np.asarray([[float(x), float(y)]], dtype=np.float64)
-    best_area: str | None = None
-    best_edge_dist = float(boundary_fallback_m)
+    if floor_id is not None:
+        same_floor = [
+            r for r in rooms if isinstance(r, Mapping) and r.get("floor_id") == floor_id
+        ]
+        unassigned_rooms = [
+            r for r in rooms if isinstance(r, Mapping) and not r.get("floor_id")
+        ]
+        candidate_groups: tuple[Sequence[Mapping[str, Any]], ...] = (
+            same_floor,
+            unassigned_rooms,
+        )
+    else:
+        candidate_groups = (rooms,)
 
-    for room in rooms:
-        area_id = str(room.get("area_id", "")).strip()
-        poly = room.get("polygon")
-        if not area_id or not poly:
+    pt = np.asarray([[float(x), float(y)]], dtype=np.float64)
+    for group in candidate_groups:
+        if not group:
             continue
-        if bool(points_in_polygon(pt, poly)[0]):
-            return area_id
-        verts = _polygon_vertices(poly)
-        if len(verts) >= 3:
-            verts_next = np.roll(verts, -1, axis=0)
-            dist = float(np.min(point_to_segment_distance(pt, verts, verts_next)))
-            if dist <= best_edge_dist:
-                best_edge_dist = dist
-                best_area = area_id
-    return best_area
+        best_area: str | None = None
+        best_edge_dist = float(boundary_fallback_m)
+        for room in group:
+            area_id = str(room.get("area_id", "")).strip()
+            poly = room.get("polygon")
+            if not area_id or not poly:
+                continue
+            if bool(points_in_polygon(pt, poly)[0]):
+                return area_id
+            verts = _polygon_vertices(poly)
+            if len(verts) >= 3:
+                verts_next = np.roll(verts, -1, axis=0)
+                dist = float(np.min(point_to_segment_distance(pt, verts, verts_next)))
+                if dist <= best_edge_dist:
+                    best_edge_dist = dist
+                    best_area = area_id
+        if best_area is not None:
+            return best_area
+    return None
+
+
+def _rooms_for_floor(
+    rooms: Sequence[Mapping[str, Any]] | None,
+    floor_id: str | None,
+) -> list[Mapping[str, Any]]:
+    if not rooms:
+        return []
+    if floor_id is None:
+        return list(rooms)
+    matched = [
+        r
+        for r in rooms
+        if isinstance(r, Mapping) and (r.get("floor_id") in (floor_id, None))
+    ]
+    return matched
+
+
+def _walls_for_floor(
+    walls: Sequence[_WallSegment],
+    floor_id: str | None,
+) -> list[_WallSegment]:
+    if not walls or floor_id is None:
+        return list(walls)
+    return [w for w in walls if w.floor_id is None or w.floor_id == floor_id]
 
 
 def _rooms_for_wall(
@@ -701,7 +853,15 @@ def detect_active_rti_links(
 ) -> list[RadioLink]:
     """Extract active RTI segments from CSI/Zigbee perturbation measurements."""
     positions = _normalize_node_positions(node_positions)
+    node_floors = _normalize_node_floors(node_positions)
     active: list[RadioLink] = []
+
+    def _pair_floor(a: str, b: str) -> str | None:
+        fa = node_floors.get(a)
+        fb = node_floors.get(b)
+        if fa and fb and fa == fb:
+            return fa
+        return None
 
     if radio_links:
         for idx, raw in enumerate(radio_links):
@@ -715,6 +875,7 @@ def detect_active_rti_links(
                             intensity=min(5.0, max(0.05, float(raw.intensity))),
                             kind=raw.kind,
                             breathing_energy=max(0.0, float(raw.breathing_energy)),
+                            floor_id=raw.floor_id,
                         )
                     )
                 continue
@@ -725,13 +886,18 @@ def detect_active_rti_links(
             if kind not in {"csi", "zigbee"}:
                 kind = "csi"
 
+            raw_floor = raw.get("floor_id")
+            link_floor = str(raw_floor).strip() if raw_floor else None
             start = _as_point2d(raw.get("from", raw.get("start")))
             end = _as_point2d(raw.get("to", raw.get("end")))
             if (start is None or end is None) and "nodes" in raw:
                 pair = raw.get("nodes")
                 if isinstance(pair, (tuple, list)) and len(pair) == 2:
-                    start = positions.get(str(pair[0]))
-                    end = positions.get(str(pair[1]))
+                    na, nb = str(pair[0]), str(pair[1])
+                    start = positions.get(na)
+                    end = positions.get(nb)
+                    if link_floor is None:
+                        link_floor = _pair_floor(na, nb)
             if start is None or end is None:
                 continue
 
@@ -764,6 +930,7 @@ def detect_active_rti_links(
                     intensity=min(5.0, max(0.05, norm_intensity)),
                     kind=kind,
                     breathing_energy=max(0.0, breathing),
+                    floor_id=link_floor,
                 )
             )
 
@@ -787,6 +954,7 @@ def detect_active_rti_links(
                     end=positions[b],
                     intensity=min(5.0, max(0.05, val * 4.0)),
                     kind="csi",
+                    floor_id=_pair_floor(a, b),
                 )
             )
 
@@ -810,6 +978,7 @@ def detect_active_rti_links(
                     end=positions[b],
                     intensity=min(5.0, max(0.05, val / 25.0)),
                     kind="zigbee",
+                    floor_id=_pair_floor(a, b),
                 )
             )
 
@@ -1084,20 +1253,27 @@ class ParticleTracker:
         ]
         for i in range(n):
             for j in range(i + 1, n):
+                fi = links[i].floor_id
+                fj = links[j].floor_id
+                if fi is not None and fj is not None and fi != fj:
+                    continue
                 seg_dist = _segment_pair_min_distance(
                     links[i].start, links[i].end, links[j].start, links[j].end
                 )
                 if seg_dist > self.cluster_link_distance_m:
                     continue
+                pair_floor = fi if fi is not None else fj
+                floor_walls = _walls_for_floor(walls, pair_floor)
+                floor_rooms = _rooms_for_floor(rooms, pair_floor)
                 if bool(
                     wall_collision(
                         mids[i],
                         mids[j],
-                        walls,
+                        floor_walls,
                         door_events=doors,
                         timestamp=timestamp,
                         door_grace_s=self.door_grace_s,
-                        rooms=rooms,
+                        rooms=floor_rooms,
                     )
                 ):
                     continue
@@ -1110,6 +1286,11 @@ class ParticleTracker:
             str(r.get("area_id")): r.get("polygon")
             for r in (rooms or ())
             if r.get("area_id") and r.get("polygon")
+        }
+        room_floors = {
+            str(r.get("area_id")): (str(r.get("floor_id")).strip() if r.get("floor_id") else None)
+            for r in (rooms or ())
+            if r.get("area_id")
         }
 
         for i in range(n):
@@ -1126,10 +1307,17 @@ class ParticleTracker:
                         visited[nxt] = True
                         stack.append(nxt)
 
+            comp_floors = [lnk.floor_id for lnk in comp if lnk.floor_id is not None]
+            cluster_floor = comp_floors[0] if comp_floors else None
+            floor_rooms = _rooms_for_floor(rooms, cluster_floor)
             hx, hy = self._estimate_hotspot(
-                comp, width_m, height_m, rooms, radio_observations
+                comp, width_m, height_m, floor_rooms, radio_observations
             )
-            area_id = find_area_for_point(hx, hy, rooms)
+            area_id = find_area_for_point(
+                hx, hy, floor_rooms, floor_id=cluster_floor
+            )
+            if cluster_floor is None and area_id is not None:
+                cluster_floor = room_floors.get(area_id)
             clusters.append(
                 _ObservationCluster(
                     links=comp,
@@ -1138,28 +1326,34 @@ class ParticleTracker:
                     area_id=area_id,
                     has_zigbee=any(lnk.kind == "zigbee" for lnk in comp),
                     has_csi=any(lnk.kind == "csi" for lnk in comp),
+                    floor_id=cluster_floor,
                 )
             )
 
-        # Merge nearby clusters ONLY if in same/adjacent rooms without blocking walls.
+        # Merge nearby clusters ONLY if on same floor and in same/adjacent rooms without blocking walls.
         merged = True
         while merged and len(clusters) > 1:
             merged = False
             for i in range(len(clusters)):
                 for j in range(i + 1, len(clusters)):
                     ca, cb = clusters[i], clusters[j]
+                    if ca.floor_id is not None and cb.floor_id is not None and ca.floor_id != cb.floor_id:
+                        continue
                     dist = math.hypot(ca.hx - cb.hx, ca.hy - cb.hy)
                     if dist >= self.min_target_separation_m:
                         continue
+                    pair_floor = ca.floor_id if ca.floor_id is not None else cb.floor_id
+                    floor_walls = _walls_for_floor(walls, pair_floor)
+                    floor_rooms = _rooms_for_floor(rooms, pair_floor)
                     if bool(
                         wall_collision(
                             (ca.hx, ca.hy),
                             (cb.hx, cb.hy),
-                            walls,
+                            floor_walls,
                             door_events=doors,
                             timestamp=timestamp,
                             door_grace_s=self.door_grace_s,
-                            rooms=rooms,
+                            rooms=floor_rooms,
                         )
                     ):
                         continue
@@ -1171,15 +1365,21 @@ class ParticleTracker:
 
                     combined_links = ca.links + cb.links
                     hx, hy = self._estimate_hotspot(
-                        combined_links, width_m, height_m, rooms, radio_observations
+                        combined_links, width_m, height_m, floor_rooms, radio_observations
                     )
+                    area_id = find_area_for_point(
+                        hx, hy, floor_rooms, floor_id=pair_floor
+                    )
+                    if pair_floor is None and area_id is not None:
+                        pair_floor = room_floors.get(area_id)
                     clusters[i] = _ObservationCluster(
                         links=combined_links,
                         hx=hx,
                         hy=hy,
-                        area_id=find_area_for_point(hx, hy, rooms),
+                        area_id=area_id,
                         has_zigbee=ca.has_zigbee or cb.has_zigbee,
                         has_csi=ca.has_csi or cb.has_csi,
+                        floor_id=pair_floor,
                     )
                     clusters.pop(j)
                     merged = True
@@ -1343,6 +1543,8 @@ class ParticleTracker:
         particles: np.ndarray,
         weights: np.ndarray,
         rooms: Sequence[Mapping[str, Any]] | None,
+        *,
+        floor_id: str | None = None,
     ) -> tuple[float, float, float, str | None]:
         w_sum = float(np.sum(weights))
         if w_sum <= 0.0:
@@ -1355,8 +1557,78 @@ class ParticleTracker:
         var_x = float(np.sum(weights * (particles[:, 0] - x) ** 2))
         var_y = float(np.sum(weights * (particles[:, 1] - y) ** 2))
         accuracy_m = min(5.0, max(0.25, math.sqrt(max(0.0, var_x + var_y))))
-        area_id = find_area_for_point(x, y, rooms)
+        area_id = find_area_for_point(x, y, rooms, floor_id=floor_id)
         return x, y, accuracy_m, area_id
+
+    @staticmethod
+    def _door_floors(
+        door: DoorEvent,
+        room_floors: Mapping[str, str | None],
+    ) -> set[str]:
+        floors: set[str] = set()
+        if door.floor_id:
+            floors.add(door.floor_id)
+        for fid in door.floor_ids:
+            if fid:
+                floors.add(fid)
+        for aid in door.area_ids:
+            rf = room_floors.get(aid)
+            if rf:
+                floors.add(rf)
+        return floors
+
+    def _can_transition_floor(
+        self,
+        track: _TargetTrack,
+        cluster: _ObservationCluster,
+        *,
+        stairs: Sequence[StairPortal],
+        doors: Sequence[DoorEvent],
+        room_floors: Mapping[str, str | None],
+        timestamp: float,
+    ) -> tuple[bool, StairPortal | None]:
+        if (
+            track.floor_id is None
+            or cluster.floor_id is None
+            or track.floor_id == cluster.floor_id
+        ):
+            return True, None
+
+        for portal in stairs:
+            if not portal.connects(track.floor_id, cluster.floor_id):
+                continue
+            d_track = math.hypot(track.x - portal.x, track.y - portal.y)
+            d_cluster = math.hypot(cluster.hx - portal.x, cluster.hy - portal.y)
+            near_portal = (
+                d_track <= portal.radius_m
+                or (
+                    d_cluster <= portal.radius_m
+                    and d_track <= portal.radius_m + 1.2
+                )
+            )
+            if near_portal and d_cluster <= max(portal.radius_m * 1.8, portal.radius_m + 1.5):
+                return True, portal
+
+        for door in doors:
+            if not door.is_passable(timestamp, self.door_grace_s):
+                continue
+            d_floors = self._door_floors(door, room_floors)
+            if cluster.floor_id not in d_floors:
+                continue
+            if door.position is not None:
+                d_track = math.hypot(
+                    track.x - door.position[0], track.y - door.position[1]
+                )
+                d_cluster = math.hypot(
+                    cluster.hx - door.position[0], cluster.hy - door.position[1]
+                )
+                if d_track > max(door.radius_m * 2.5, 2.5) and d_cluster > max(
+                    door.radius_m * 2.5, 2.5
+                ):
+                    continue
+            return True, None
+
+        return False, None
 
     def _trim_and_append_trail(
         self,
@@ -1379,6 +1651,7 @@ class ParticleTracker:
         rooms: Sequence[Mapping[str, Any]] | None,
         room_polygons: Mapping[str, Any],
         radio_observations: Mapping[str, Any] | None,
+        floor_elevations: Mapping[str, float],
         timestamp: float,
     ) -> _TargetTrack:
         target_id = f"person_{self._next_person_idx}"
@@ -1401,8 +1674,9 @@ class ParticleTracker:
                     np.asarray([cluster.hx, cluster.hy], dtype=np.float64),
                 )
 
+        floor_rooms = _rooms_for_floor(rooms, cluster.floor_id)
         likelihood = compute_rti_likelihood(particles, cluster.links) * compute_fingerprint_likelihood(
-            particles, rooms, radio_observations
+            particles, floor_rooms, radio_observations
         )
         w_sum = float(np.sum(likelihood))
         weights = (
@@ -1414,9 +1688,17 @@ class ParticleTracker:
         if ess < 0.5 * n:
             particles, weights = _systematic_resample(particles, weights, self._rng)
 
-        x, y, accuracy_m, area_id = self._summarize_particles(particles, weights, rooms)
+        x, y, accuracy_m, area_id = self._summarize_particles(
+            particles, weights, floor_rooms, floor_id=cluster.floor_id
+        )
         trail: deque[tuple[float, float, float]] = deque()
         self._trim_and_append_trail(trail, timestamp, x, y)
+        track_floor = cluster.floor_id
+        track_z = (
+            round(float(floor_elevations.get(track_floor, 0.0)), 3)
+            if track_floor
+            else 0.0
+        )
         return _TargetTrack(
             target_id=target_id,
             particles=particles,
@@ -1428,6 +1710,8 @@ class ParticleTracker:
             area_id=area_id or cluster.area_id,
             last_update_ts=timestamp,
             last_active_ts=timestamp,
+            z=track_z,
+            floor_id=track_floor,
             ema_speed_mps=self.moving_speed_threshold_mps,
             trail=trail,
         )
@@ -1446,6 +1730,8 @@ class ParticleTracker:
         door_events: Sequence[Any] | None = None,
         power_plugs: Sequence[Any] | None = None,
         breathing_by_area: Mapping[str, float] | None = None,
+        floors: Sequence[Mapping[str, Any]] | None = None,
+        stairs: Sequence[Any] | None = None,
         timestamp: float | None = None,
     ) -> list[dict[str, Any]]:
         """Advance the particle filter by one step and return target JSON dicts."""
@@ -1453,6 +1739,7 @@ class ParticleTracker:
         walls = _normalize_walls(inferred_walls)
         doors = _normalize_doors(door_events)
         plugs = _normalize_plugs(power_plugs)
+        stair_portals = _normalize_stairs(stairs)
         active_links = detect_active_rti_links(
             radio_links=radio_links,
             csi_links=csi_links,
@@ -1465,6 +1752,30 @@ class ParticleTracker:
             for r in (rooms or ())
             if r.get("area_id") and r.get("polygon")
         }
+        room_floors = {
+            str(r.get("area_id")): (str(r.get("floor_id")).strip() if r.get("floor_id") else None)
+            for r in (rooms or ())
+            if r.get("area_id")
+        }
+        floor_elevations: dict[str, float] = {}
+        for r in (rooms or ()):
+            if isinstance(r, Mapping) and r.get("floor_id") and "z" in r and r["z"] is not None:
+                try:
+                    floor_elevations[str(r["floor_id"]).strip()] = float(r["z"])
+                except (TypeError, ValueError):
+                    pass
+        for fl in (floors or ()):
+            if isinstance(fl, Mapping) and fl.get("floor_id"):
+                fid = str(fl["floor_id"]).strip()
+                try:
+                    level = int(fl.get("level", 0))
+                except (TypeError, ValueError):
+                    level = 0
+                try:
+                    elev = float(fl.get("elevation_m", float(level) * 2.7))
+                except (TypeError, ValueError):
+                    elev = float(level) * 2.7
+                floor_elevations[fid] = elev
 
         clusters = self._cluster_links(
             active_links,
@@ -1477,22 +1788,54 @@ class ParticleTracker:
             radio_observations=radio_observations,
         )
 
-        # 1. Greedy nearest-neighbor data association gated by wall_collision.
+        # 1. Greedy nearest-neighbor data association gated by floor transitions and wall_collision.
         candidate_pairs: list[tuple[float, str, int]] = []
+        transition_portals: dict[tuple[str, int], StairPortal | None] = {}
         for tid, track in self._tracks.items():
             for c_idx, cluster in enumerate(clusters):
                 dist = math.hypot(track.x - cluster.hx, track.y - cluster.hy)
                 if dist > self.max_association_distance_m:
                     continue
+
+                if (
+                    track.floor_id is not None
+                    and cluster.floor_id is not None
+                    and track.floor_id != cluster.floor_id
+                ):
+                    allowed, portal = self._can_transition_floor(
+                        track,
+                        cluster,
+                        stairs=stair_portals,
+                        doors=doors,
+                        room_floors=room_floors,
+                        timestamp=ts,
+                    )
+                    if not allowed:
+                        continue
+                    transition_portals[(tid, c_idx)] = portal
+                    # On floor change via stair/door, check wall collision on target floor from portal.
+                    origin_xy = (
+                        (portal.x, portal.y) if portal is not None else (track.x, track.y)
+                    )
+                    target_walls = _walls_for_floor(walls, cluster.floor_id)
+                    target_rooms = _rooms_for_floor(rooms, cluster.floor_id)
+                else:
+                    origin_xy = (track.x, track.y)
+                    active_floor = (
+                        track.floor_id if track.floor_id is not None else cluster.floor_id
+                    )
+                    target_walls = _walls_for_floor(walls, active_floor)
+                    target_rooms = _rooms_for_floor(rooms, active_floor)
+
                 if bool(
                     wall_collision(
-                        (track.x, track.y),
+                        origin_xy,
                         (cluster.hx, cluster.hy),
-                        walls,
+                        target_walls,
                         door_events=doors,
                         timestamp=ts,
                         door_grace_s=self.door_grace_s,
-                        rooms=rooms,
+                        rooms=target_rooms,
                     )
                 ):
                     continue
@@ -1514,23 +1857,54 @@ class ParticleTracker:
         for tid, track in list(self._tracks.items()):
             dt = max(0.0, ts - track.last_update_ts)
             if tid in matched_tracks:
-                cluster = clusters[matched_tracks[tid]]
+                c_idx = matched_tracks[tid]
+                cluster = clusters[c_idx]
+                floor_changed = (
+                    track.floor_id is not None
+                    and cluster.floor_id is not None
+                    and track.floor_id != cluster.floor_id
+                )
+                if floor_changed:
+                    track.floor_id = cluster.floor_id
+                    track.z = (
+                        round(float(floor_elevations.get(track.floor_id, 0.0)), 3)
+                        if track.floor_id
+                        else 0.0
+                    )
+                    portal = transition_portals.get((tid, c_idx))
+                    anchor_x = portal.x if portal is not None else cluster.hx
+                    anchor_y = portal.y if portal is not None else cluster.hy
+                    n = len(track.particles)
+                    track.particles = np.column_stack(
+                        (
+                            np.clip(self._rng.normal(anchor_x, 0.35, size=n), 0.0, width_m),
+                            np.clip(self._rng.normal(anchor_y, 0.35, size=n), 0.0, height_m),
+                        )
+                    )
+                    track.weights = np.full(n, 1.0 / n, dtype=np.float64)
+                elif track.floor_id is None and cluster.floor_id is not None:
+                    track.floor_id = cluster.floor_id
+                    track.z = round(float(floor_elevations.get(track.floor_id, 0.0)), 3)
+
+                active_floor = track.floor_id
+                floor_walls = _walls_for_floor(walls, active_floor)
+                floor_rooms = _rooms_for_floor(rooms, active_floor)
                 sigma = max(0.45, 1.5 * max(dt, 0.2))
                 track.particles = self._apply_bounded_motion(
                     track.particles,
                     sigma_m=sigma,
                     width_m=width_m,
                     height_m=height_m,
-                    walls=walls,
+                    walls=floor_walls,
                     doors=doors,
                     timestamp=ts,
-                    rooms=rooms,
+                    rooms=floor_rooms,
                     explore_fraction=0.15,
                 )
                 likelihood = compute_rti_likelihood(
                     track.particles, cluster.links
                 ) * compute_fingerprint_likelihood(
-                    track.particles, rooms, radio_observations
+                    track.particles, floor_rooms, radio_observations
                 )
                 new_weights = track.weights * likelihood
                 w_sum = float(np.sum(new_weights))
@@ -1549,7 +1923,7 @@ class ParticleTracker:
 
                 prev_x, prev_y = track.x, track.y
                 nx, ny, accuracy_m, area_id = self._summarize_particles(
-                    track.particles, track.weights, rooms
+                    track.particles, track.weights, floor_rooms, floor_id=active_floor
                 )
                 inst_speed = math.hypot(nx - prev_x, ny - prev_y) / max(dt, 0.05)
                 track.ema_speed_mps = 0.6 * inst_speed + 0.4 * track.ema_speed_mps
@@ -1566,12 +1940,15 @@ class ParticleTracker:
                 self._trim_and_append_trail(track.trail, ts, nx, ny)
             else:
                 area_id = track.area_id
+                active_floor = track.floor_id
+                floor_walls = _walls_for_floor(walls, active_floor)
+                floor_rooms = _rooms_for_floor(rooms, active_floor)
                 area_doors = self._doors_for_area(area_id, doors, room_polygons)
                 door_passable = any(
                     d.is_passable(ts, self.door_grace_s) for d in area_doors
                 )
                 breathing = self._area_breathing_energy(
-                    area_id, breathing_by_area, active_links, rooms
+                    area_id, breathing_by_area, active_links, floor_rooms
                 )
                 active_plug = self._has_active_plug(area_id, plugs)
                 wasp_confirmed = (
@@ -1587,15 +1964,15 @@ class ParticleTracker:
                         sigma_m=0.03,
                         width_m=width_m,
                         height_m=height_m,
-                        walls=walls,
+                        walls=floor_walls,
                         doors=doors,
                         timestamp=ts,
-                        rooms=rooms,
+                        rooms=floor_rooms,
                         explore_fraction=0.0,
                         restrict_polygon=restrict_poly,
                     )
                     likelihood = compute_fingerprint_likelihood(
-                        track.particles, rooms, radio_observations
+                        track.particles, floor_rooms, radio_observations
                     )
                     if active_plug is not None and active_plug.position is not None:
                         px, py = active_plug.position
@@ -1615,7 +1992,7 @@ class ParticleTracker:
                         )
 
                     nx, ny, accuracy_m, resolved_area = self._summarize_particles(
-                        track.particles, track.weights, rooms
+                        track.particles, track.weights, floor_rooms, floor_id=active_floor
                     )
                     track.x, track.y = nx, ny
                     track.accuracy_m = accuracy_m
@@ -1634,14 +2011,14 @@ class ParticleTracker:
                         sigma_m=0.06,
                         width_m=width_m,
                         height_m=height_m,
-                        walls=walls,
+                        walls=floor_walls,
                         doors=doors,
                         timestamp=ts,
-                        rooms=rooms,
+                        rooms=floor_rooms,
                         explore_fraction=0.0,
                     )
                     nx, ny, accuracy_m, resolved_area = self._summarize_particles(
-                        track.particles, track.weights, rooms
+                        track.particles, track.weights, floor_rooms, floor_id=active_floor
                     )
                     track.x, track.y = nx, ny
                     track.accuracy_m = accuracy_m
@@ -1655,7 +2032,7 @@ class ParticleTracker:
         for tid in expired_track_ids:
             self._tracks.pop(tid, None)
 
-        # 3. Unmatched clusters: spawn new targets or reject isolated CSI spikes.
+        # 3. Unmatched clusters: spawn new targets or reject isolated CSI / inter-slab bleed.
         occupied_areas = {t.area_id for t in self._tracks.values() if t.area_id is not None}
         cluster_areas = {c.area_id for c in clusters if c.area_id is not None}
 
@@ -1669,6 +2046,31 @@ class ParticleTracker:
             )
             has_door_sensor = len(area_doors) > 0
             active_plug = self._has_active_plug(area_id, plugs)
+
+            # Reject cross-floor vertical bleed directly above/below an existing track
+            # when no stair portal or open floor door supports a new occupant there.
+            if cluster.floor_id is not None and active_plug is None:
+                blocked_by_bleed = False
+                for existing in self._tracks.values():
+                    if existing.floor_id is None or existing.floor_id == cluster.floor_id:
+                        continue
+                    if (
+                        math.hypot(existing.x - cluster.hx, existing.y - cluster.hy)
+                        < self.min_target_separation_m
+                    ):
+                        allowed, _ = self._can_transition_floor(
+                            existing,
+                            cluster,
+                            stairs=stair_portals,
+                            doors=doors,
+                            room_floors=room_floors,
+                            timestamp=ts,
+                        )
+                        if not allowed:
+                            blocked_by_bleed = True
+                            break
+                if blocked_by_bleed:
+                    continue
 
             is_empty_room_csi_only = (
                 area_id is not None
@@ -1698,6 +2100,7 @@ class ParticleTracker:
                 rooms=rooms,
                 room_polygons=room_polygons,
                 radio_observations=radio_observations,
+                floor_elevations=floor_elevations,
                 timestamp=ts,
             )
             self._tracks[new_track.target_id] = new_track
@@ -1719,8 +2122,20 @@ class ParticleTracker:
             ):
                 self._known_empty_sealed_rooms.add(area_id)
 
-        return [
-            {
+        multifloor_active = bool(
+            floors is not None
+            or stairs is not None
+            or any(
+                isinstance(r, Mapping) and (r.get("floor_id") is not None or "z" in r)
+                for r in (rooms or ())
+            )
+            or any(lnk.floor_id is not None for lnk in active_links)
+            or any(t.floor_id is not None for t in self._tracks.values())
+        )
+
+        output: list[dict[str, Any]] = []
+        for track in (self._tracks[tid] for tid in self.target_ids):
+            entry: dict[str, Any] = {
                 "id": track.target_id,
                 "x": round(track.x, 3),
                 "y": round(track.y, 3),
@@ -1729,5 +2144,8 @@ class ParticleTracker:
                 "area_id": track.area_id,
                 "trail": [[round(tx, 3), round(ty, 3)] for _, tx, ty in track.trail],
             }
-            for track in (self._tracks[tid] for tid in self.target_ids)
-        ]
+            if multifloor_active:
+                entry["floor_id"] = track.floor_id
+                entry["z"] = round(track.z, 3)
+            output.append(entry)
+        return output

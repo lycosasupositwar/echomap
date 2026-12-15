@@ -11,7 +11,15 @@ import time
 from typing import Any, Callable, Mapping
 
 DEFAULT_LAYOUT_OVERRIDES_PATH = Path("/data/layout_overrides.json")
-ALLOWED_LAYOUT_KEYS = ("inferred_walls", "nodes", "rooms", "bounds")
+ALLOWED_LAYOUT_KEYS = (
+    "inferred_walls",
+    "nodes",
+    "rooms",
+    "bounds",
+    "node_floor_overrides",
+    "floors",
+    "stairs",
+)
 _MAX_BODY_BYTES = 1024 * 1024
 _LOGGER = logging.getLogger("echomap_engine.server")
 
@@ -23,6 +31,80 @@ _STATUS_TEXT = {
     413: "Payload Too Large",
     500: "Internal Server Error",
 }
+
+
+def _sanitize_floors_list(raw_floors: Any) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    if not isinstance(raw_floors, list):
+        return cleaned
+    for item in raw_floors:
+        if not isinstance(item, Mapping):
+            continue
+        floor_id = str(item.get("floor_id") or item.get("id") or "").strip()
+        if not floor_id:
+            continue
+        name = str(item.get("name") or floor_id).strip() or floor_id
+        try:
+            level = int(item.get("level", 0))
+        except (TypeError, ValueError):
+            level = 0
+        elev_val: float | None = None
+        if "elevation_m" in item and item["elevation_m"] is not None:
+            try:
+                parsed = float(item["elevation_m"])
+                if math.isfinite(parsed):
+                    elev_val = parsed
+            except (TypeError, ValueError):
+                elev_val = None
+        if elev_val is None:
+            elev_val = float(level) * 2.7
+        cleaned.append(
+            {
+                "floor_id": floor_id,
+                "name": name,
+                "level": level,
+                "elevation_m": round(elev_val, 3),
+            }
+        )
+    return cleaned
+
+
+def _sanitize_stairs_list(raw_stairs: Any) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    if not isinstance(raw_stairs, list):
+        return cleaned
+    for idx, item in enumerate(raw_stairs):
+        if not isinstance(item, Mapping):
+            continue
+        from_floor = str(item.get("from_floor") or "").strip()
+        to_floor = str(item.get("to_floor") or "").strip()
+        if not from_floor or not to_floor:
+            continue
+        try:
+            x = float(item["x"])
+            y = float(item["y"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        try:
+            radius_m = float(item.get("radius_m", 1.2))
+        except (TypeError, ValueError):
+            radius_m = 1.2
+        if not math.isfinite(radius_m) or radius_m <= 0.0:
+            radius_m = 1.2
+        stair_id = str(item.get("id") or f"stair_{idx}").strip() or f"stair_{idx}"
+        cleaned.append(
+            {
+                "id": stair_id,
+                "x": round(x, 3),
+                "y": round(y, 3),
+                "from_floor": from_floor,
+                "to_floor": to_floor,
+                "radius_m": round(max(0.1, radius_m), 3),
+            }
+        )
+    return cleaned
 
 
 def sanitize_layout_overrides(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -49,6 +131,22 @@ def sanitize_layout_overrides(payload: Mapping[str, Any]) -> dict[str, Any]:
                     continue
         if bounds:
             cleaned["bounds"] = bounds
+
+    raw_nfo = payload.get("node_floor_overrides")
+    if isinstance(raw_nfo, Mapping):
+        nfo: dict[str, str] = {}
+        for raw_nid, raw_fid in raw_nfo.items():
+            nid = str(raw_nid or "").strip()
+            fid = str(raw_fid).strip() if raw_fid is not None else ""
+            if nid and fid:
+                nfo[nid] = fid
+        cleaned["node_floor_overrides"] = nfo
+
+    if isinstance(payload.get("floors"), list):
+        cleaned["floors"] = _sanitize_floors_list(payload.get("floors"))
+
+    if isinstance(payload.get("stairs"), list):
+        cleaned["stairs"] = _sanitize_stairs_list(payload.get("stairs"))
 
     return cleaned
 
@@ -84,7 +182,7 @@ def apply_layout_overrides(
     snapshot: Mapping[str, Any],
     overrides: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """Overlay persisted manual walls/nodes/rooms/bounds onto a map snapshot."""
+    """Overlay persisted manual walls/nodes/rooms/bounds/floors/stairs onto a map snapshot."""
     result = dict(snapshot)
     if not overrides:
         return result
@@ -96,6 +194,68 @@ def apply_layout_overrides(
             result[key] = [dict(item) if isinstance(item, Mapping) else item for item in val]
         elif isinstance(val, Mapping):
             result[key] = dict(val)
+
+    has_nfo_override = "node_floor_overrides" in overrides
+    nodes_from_override = "nodes" in overrides
+    override_nodes_have_floor = nodes_from_override and any(
+        isinstance(n, Mapping) and ("floor_id" in n or "z" in n)
+        for n in (overrides.get("nodes") or [])
+    )
+    is_multifloor_ctx = (
+        "floors" in result
+        or "node_floor_overrides" in result
+        or has_nfo_override
+        or "stairs" in overrides
+    )
+    if is_multifloor_ctx and (
+        not nodes_from_override or override_nodes_have_floor or has_nfo_override
+    ):
+        active_nfo = (
+            dict(overrides["node_floor_overrides"])
+            if has_nfo_override and isinstance(overrides["node_floor_overrides"], Mapping)
+            else dict(result.get("node_floor_overrides") or {})
+        )
+        if has_nfo_override or "node_floor_overrides" in result:
+            result["node_floor_overrides"] = active_nfo
+
+        elev_by_floor: dict[str, float] = {}
+        for floor in result.get("floors", []):
+            if isinstance(floor, Mapping) and floor.get("floor_id"):
+                fid = str(floor["floor_id"])
+                try:
+                    elev_by_floor[fid] = float(
+                        floor.get("elevation_m", float(floor.get("level", 0)) * 2.7)
+                    )
+                except (TypeError, ValueError):
+                    elev_by_floor[fid] = 0.0
+
+        raw_nodes = result.get("nodes")
+        if isinstance(raw_nodes, list):
+            updated_nodes: list[dict[str, Any]] = []
+            unassigned: list[str] = []
+            for node in raw_nodes:
+                if not isinstance(node, Mapping):
+                    continue
+                item = dict(node)
+                nid = str(item.get("id") or "")
+                base_floor = item.get("ha_floor_id", item.get("floor_id"))
+                resolved_floor = (
+                    active_nfo.get(nid) if nid in active_nfo else base_floor
+                )
+                resolved_floor = (
+                    str(resolved_floor).strip() if resolved_floor else None
+                )
+                item["floor_id"] = resolved_floor
+                item["z"] = (
+                    round(elev_by_floor.get(resolved_floor, 0.0), 3)
+                    if resolved_floor
+                    else 0.0
+                )
+                if nid and not resolved_floor:
+                    unassigned.append(nid)
+                updated_nodes.append(item)
+            result["nodes"] = updated_nodes
+            result["unassigned_nodes"] = sorted(unassigned)
     return result
 
 
@@ -279,10 +439,17 @@ class EchoMapEngineServer:
                 await self._send_json(writer, 400, {"error": "json_object_required"})
                 return
 
-            saved = save_layout_overrides(payload, self._layout_path)
+            sanitized_incoming = sanitize_layout_overrides(payload)
+            merged_payload = dict(self._layout_overrides)
+            merged_payload.update(sanitized_incoming)
+            saved = save_layout_overrides(merged_payload, self._layout_path)
             self._layout_overrides = saved
             if self._on_layout_saved is not None:
                 self._on_layout_saved(dict(saved))
+            if self._latest_snapshot is not None:
+                self._latest_snapshot = apply_layout_overrides(
+                    self._latest_snapshot, self._layout_overrides
+                )
             await self._send_json(
                 writer,
                 200,

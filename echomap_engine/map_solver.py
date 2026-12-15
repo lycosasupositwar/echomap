@@ -21,6 +21,7 @@ class RadioPropagationModel:
     pl_max_db: float = 95.0
     min_distance_m: float = 0.2
     max_distance_m: float = 40.0
+    slab_attenuation_db: float = 18.0
 
     def expected_path_loss_db(self, distance_m: float) -> float:
         """Return free-space/log-distance expected path loss (dB) at distance_m."""
@@ -34,12 +35,89 @@ class RadioPropagationModel:
         clamped = min(255.0, max(0.0, float(lqi)))
         return self.pl_max_db - (clamped / 255.0) * (self.pl_max_db - self.pl_min_db)
 
-    def lqi_to_distance_m(self, lqi: float) -> float:
-        """Convert Zigbee LQI to a clamped pseudo-distance in meters."""
-        pl_db = self.lqi_to_path_loss_db(lqi)
+    def lqi_to_distance_m(self, lqi: float, *, floors_crossed: int = 0) -> float:
+        """Convert Zigbee LQI to a clamped 3D pseudo-distance in meters."""
+        pl_db = (
+            self.lqi_to_path_loss_db(lqi)
+            - abs(int(floors_crossed)) * self.slab_attenuation_db
+        )
         exponent = (pl_db - self.pl0_db) / (10.0 * self.path_loss_exponent)
         dist = self.d0_m * (10.0**exponent)
         return min(self.max_distance_m, max(self.min_distance_m, dist))
+
+
+def normalize_floors(
+    floors: Iterable[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Normalize floor definitions with integer level and default elevation_m = level * 2.7."""
+    if not floors:
+        return []
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for raw in floors:
+        if not isinstance(raw, Mapping):
+            continue
+        floor_id = str(raw.get("floor_id") or raw.get("id") or "").strip()
+        if not floor_id or floor_id in seen_ids:
+            continue
+        seen_ids.add(floor_id)
+        name = str(raw.get("name") or floor_id).strip() or floor_id
+        try:
+            level = int(raw.get("level", 0))
+        except (TypeError, ValueError):
+            level = 0
+        elev_val: float | None = None
+        if raw.get("elevation_m") is not None:
+            try:
+                parsed = float(raw["elevation_m"])
+                if math.isfinite(parsed):
+                    elev_val = parsed
+            except (TypeError, ValueError):
+                elev_val = None
+        if elev_val is None:
+            elev_val = float(level) * 2.7
+        normalized.append(
+            {
+                "floor_id": floor_id,
+                "name": name,
+                "level": level,
+                "elevation_m": round(elev_val, 3),
+            }
+        )
+    normalized.sort(key=lambda item: (item["level"], item["floor_id"]))
+    return normalized
+
+
+def resolve_node_floors(
+    node_ids: Iterable[str],
+    ha_node_floors: Mapping[str, str | None] | None = None,
+    node_floor_overrides: Mapping[str, str | None] | None = None,
+) -> dict[str, str | None]:
+    """Resolve node floor_id using priority: node_floor_overrides > HA floor_id > None."""
+    resolved: dict[str, str | None] = {}
+    ha_map = ha_node_floors or {}
+    override_map = node_floor_overrides or {}
+    for raw_nid in node_ids:
+        nid = str(raw_nid or "").strip()
+        if not nid:
+            continue
+        raw_override = override_map.get(nid)
+        if raw_override is not None and str(raw_override).strip():
+            resolved[nid] = str(raw_override).strip()
+            continue
+        raw_ha = ha_map.get(nid)
+        if raw_ha is not None and str(raw_ha).strip():
+            resolved[nid] = str(raw_ha).strip()
+            continue
+        resolved[nid] = None
+    return resolved
+
+
+def project_horizontal_distance(distance_3d_m: float, delta_z_m: float) -> float:
+    """Project a 3D Euclidean distance onto the horizontal XY plane."""
+    d3 = float(distance_3d_m)
+    dz = float(delta_z_m)
+    return math.sqrt(max(d3 * d3 - dz * dz, 0.0))
 
 
 def _normalize_pairwise_map(
@@ -146,23 +224,50 @@ def solve_node_positions(
     node_ids: Iterable[str] | None = None,
     model: RadioPropagationModel | None = None,
     previous_positions: Mapping[str, tuple[float, float]] | None = None,
+    floors: Iterable[Mapping[str, Any]] | None = None,
+    node_floors: Mapping[str, str | None] | None = None,
+    node_floor_overrides: Mapping[str, str | None] | None = None,
 ) -> dict[str, tuple[float, float]]:
-    """Compute 2D (x, y) coordinates of fixed nodes using classical MDS.
+    """Compute 2D (x, y) coordinates of fixed nodes using constrained 2.5D/3D MDS.
 
     FTM distances (in meters) override Zigbee LQI pseudo-distances when both are
-    present. Missing links in partial graphs are completed via Floyd-Warshall
-    shortest paths before double-centering.
+    present. For inter-floor links, slab attenuation (abs(level_a - level_b) *
+    slab_attenuation_db) is subtracted before projecting the 3D distance onto the
+    horizontal XY plane so stacked floors align automatically.
     """
     radio_model = model or RadioPropagationModel()
     ftm_pairs = _normalize_pairwise_map(ftm_distances, positive_only=True)
     lqi_pairs = _normalize_pairwise_map(lqi_matrix, positive_only=False)
-    nodes = _collect_node_ids(ftm_pairs, lqi_pairs, node_ids)
+    extra_ids: set[str] = set(str(nid) for nid in (node_ids or ()) if str(nid))
+    if node_floors:
+        extra_ids.update(str(nid) for nid in node_floors if str(nid))
+    if node_floor_overrides:
+        extra_ids.update(str(nid) for nid in node_floor_overrides if str(nid))
+    nodes = _collect_node_ids(ftm_pairs, lqi_pairs, extra_ids or None)
 
     n = len(nodes)
     if n == 0:
         return {}
     if n == 1:
         return {nodes[0]: (0.0, 0.0)}
+
+    normalized_floors = normalize_floors(floors)
+    level_by_floor = {f["floor_id"]: int(f["level"]) for f in normalized_floors}
+    elev_by_floor = {f["floor_id"]: float(f["elevation_m"]) for f in normalized_floors}
+    resolved_floors = resolve_node_floors(
+        nodes,
+        ha_node_floors=node_floors,
+        node_floor_overrides=node_floor_overrides,
+    )
+
+    def _interfloor_params(a: str, b: str) -> tuple[int, float]:
+        fa = resolved_floors.get(a)
+        fb = resolved_floors.get(b)
+        if fa and fb and fa in level_by_floor and fb in level_by_floor:
+            return abs(level_by_floor[fa] - level_by_floor[fb]), (
+                elev_by_floor[fa] - elev_by_floor[fb]
+            )
+        return 0, 0.0
 
     index_by_id = {nid: idx for idx, nid in enumerate(nodes)}
     dist = np.full((n, n), np.inf, dtype=np.float64)
@@ -171,14 +276,28 @@ def solve_node_positions(
     # Populate LQI pseudo-distances first, then let FTM override where measured.
     for (a, b), lqi in lqi_pairs.items():
         i, j = index_by_id[a], index_by_id[b]
-        d_lqi = radio_model.lqi_to_distance_m(lqi)
-        dist[i, j] = d_lqi
-        dist[j, i] = d_lqi
+        levels_crossed, dz = _interfloor_params(a, b)
+        if levels_crossed >= 1 and float(lqi) <= 0.0:
+            continue
+        d_3d = radio_model.lqi_to_distance_m(lqi, floors_crossed=levels_crossed)
+        d_xy = (
+            project_horizontal_distance(d_3d, dz)
+            if levels_crossed >= 1
+            else d_3d
+        )
+        dist[i, j] = d_xy
+        dist[j, i] = d_xy
 
     for (a, b), d_ftm in ftm_pairs.items():
         i, j = index_by_id[a], index_by_id[b]
-        dist[i, j] = d_ftm
-        dist[j, i] = d_ftm
+        levels_crossed, dz = _interfloor_params(a, b)
+        d_xy = (
+            project_horizontal_distance(d_ftm, dz)
+            if levels_crossed >= 1
+            else d_ftm
+        )
+        dist[i, j] = d_xy
+        dist[j, i] = d_xy
 
     if n == 2:
         d_01 = float(dist[0, 1])
@@ -242,15 +361,21 @@ class InferredWall:
     attenuation_db: float
     wall_type: str
     node_pair: tuple[str, str]
+    floor_id: str | None = None
+    z: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize wall segment in the roadmap WebSocket/JSON schema."""
-        return {
+        data: dict[str, Any] = {
             "from": [round(self.start[0], 3), round(self.start[1], 3)],
             "to": [round(self.end[0], 3), round(self.end[1], 3)],
             "attenuation_db": round(self.attenuation_db, 2),
             "type": self.wall_type,
         }
+        if self.floor_id is not None or self.z is not None:
+            data["floor_id"] = self.floor_id
+            data["z"] = round(float(self.z or 0.0), 3)
+        return data
 
 
 def infer_walls(
@@ -262,8 +387,11 @@ def infer_walls(
     partition_threshold_db: float = 6.0,
     load_bearing_threshold_db: float = 12.0,
     wall_segment_length_m: float = 1.6,
+    resolved_node_floors: Mapping[str, str | None] | None = None,
+    floor_elevations: Mapping[str, float] | None = None,
+    include_3d_fields: bool = False,
 ) -> list[InferredWall]:
-    """Infer wall segments for nearby node pairs exhibiting excess path loss."""
+    """Infer wall segments for nearby intra-floor node pairs exhibiting excess path loss."""
     radio_model = model or RadioPropagationModel()
     lqi_pairs = _normalize_pairwise_map(lqi_matrix, positive_only=False)
     half_len = max(0.1, float(wall_segment_length_m) / 2.0)
@@ -272,6 +400,11 @@ def infer_walls(
     for (a, b), lqi in sorted(lqi_pairs.items()):
         if a not in positions or b not in positions:
             continue
+        fa = resolved_node_floors.get(a) if resolved_node_floors is not None else None
+        fb = resolved_node_floors.get(b) if resolved_node_floors is not None else None
+        if resolved_node_floors is not None and fa != fb:
+            continue
+
         xa, ya = positions[a]
         xb, yb = positions[b]
         dx = xb - xa
@@ -297,6 +430,15 @@ def infer_walls(
         nx = -dy / d_geom
         ny = dx / d_geom
 
+        wall_floor = fa if include_3d_fields else None
+        wall_z: float | None = None
+        if include_3d_fields:
+            wall_z = (
+                round(float((floor_elevations or {}).get(fa, 0.0)), 3)
+                if fa is not None
+                else 0.0
+            )
+
         walls.append(
             InferredWall(
                 start=(mid_x - half_len * nx, mid_y - half_len * ny),
@@ -304,6 +446,8 @@ def infer_walls(
                 attenuation_db=excess_db,
                 wall_type=wall_type,
                 node_pair=(a, b),
+                floor_id=wall_floor,
+                z=wall_z,
             )
         )
 
@@ -312,19 +456,32 @@ def infer_walls(
 
 @dataclass(frozen=True, slots=True)
 class SpatialMapResult:
-    """Reconstructed 2D floorplan topology compatible with roadmap JSON schema."""
+    """Reconstructed 2D/3D floorplan topology compatible with roadmap JSON schema."""
 
     bounds: dict[str, float]
     nodes: list[dict[str, Any]]
     inferred_walls: list[InferredWall]
+    floors: list[dict[str, Any]] | None = None
+    stairs: list[dict[str, Any]] | None = None
+    node_floor_overrides: dict[str, str] | None = None
+    unassigned_nodes: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-serializable map payload."""
-        return {
+        data: dict[str, Any] = {
             "bounds": dict(self.bounds),
             "nodes": [dict(node) for node in self.nodes],
             "inferred_walls": [wall.to_dict() for wall in self.inferred_walls],
         }
+        if self.floors is not None:
+            data["floors"] = [dict(floor) for floor in self.floors]
+        if self.stairs is not None:
+            data["stairs"] = [dict(stair) for stair in self.stairs]
+        if self.node_floor_overrides is not None:
+            data["node_floor_overrides"] = dict(self.node_floor_overrides)
+        if self.unassigned_nodes is not None:
+            data["unassigned_nodes"] = list(self.unassigned_nodes)
+        return data
 
     def to_json(self) -> str:
         """Serialize map payload to a JSON string."""
@@ -341,16 +498,45 @@ def build_spatial_map(
     max_wall_pair_distance_m: float = 6.0,
     partition_threshold_db: float = 6.0,
     load_bearing_threshold_db: float = 12.0,
+    floors: Iterable[Mapping[str, Any]] | None = None,
+    node_floors: Mapping[str, str | None] | None = None,
+    node_floor_overrides: Mapping[str, str | None] | None = None,
+    stairs: Iterable[Mapping[str, Any]] | None = None,
 ) -> SpatialMapResult:
-    """Run 2D MDS projection and wall inference to produce a SpatialMapResult."""
+    """Run 2.5D/3D MDS projection and wall inference to produce a SpatialMapResult."""
     radio_model = model or RadioPropagationModel()
+    multifloor_active = (
+        floors is not None
+        or node_floors is not None
+        or node_floor_overrides is not None
+        or stairs is not None
+    )
+
     positions = solve_node_positions(
         ftm_distances=ftm_distances,
         lqi_matrix=lqi_matrix,
         node_ids=node_ids,
         model=radio_model,
         previous_positions=previous_positions,
+        floors=floors,
+        node_floors=node_floors,
+        node_floor_overrides=node_floor_overrides,
     )
+
+    normalized_floors = normalize_floors(floors) if multifloor_active else []
+    elev_by_floor = {
+        f["floor_id"]: float(f["elevation_m"]) for f in normalized_floors
+    }
+    resolved_floors = (
+        resolve_node_floors(
+            positions.keys(),
+            ha_node_floors=node_floors,
+            node_floor_overrides=node_floor_overrides,
+        )
+        if multifloor_active
+        else {}
+    )
+
     walls = infer_walls(
         positions,
         lqi_matrix=lqi_matrix,
@@ -358,6 +544,9 @@ def build_spatial_map(
         max_pair_distance_m=max_wall_pair_distance_m,
         partition_threshold_db=partition_threshold_db,
         load_bearing_threshold_db=load_bearing_threshold_db,
+        resolved_node_floors=resolved_floors if multifloor_active else None,
+        floor_elevations=elev_by_floor if multifloor_active else None,
+        include_3d_fields=multifloor_active,
     )
 
     if positions:
@@ -368,6 +557,45 @@ def build_spatial_map(
     else:
         width_m = 0.0
         height_m = 0.0
+
+    if multifloor_active:
+        ha_map = node_floors or {}
+        clean_overrides = {
+            str(k).strip(): str(v).strip()
+            for k, v in (node_floor_overrides or {}).items()
+            if str(k).strip() and v is not None and str(v).strip()
+        }
+        node_entries = []
+        unassigned_nodes: list[str] = []
+        for nid, (x, y) in sorted(positions.items()):
+            fid = resolved_floors.get(nid)
+            z_val = round(elev_by_floor.get(fid, 0.0), 3) if fid else 0.0
+            entry: dict[str, Any] = {
+                "id": nid,
+                "x": round(x, 3),
+                "y": round(y, 3),
+                "z": z_val,
+                "floor_id": fid,
+            }
+            if nid in ha_map:
+                raw_ha = ha_map.get(nid)
+                entry["ha_floor_id"] = str(raw_ha).strip() if raw_ha else None
+            if not fid:
+                unassigned_nodes.append(nid)
+            node_entries.append(entry)
+
+        normalized_stairs = [
+            dict(s) for s in (stairs or ()) if isinstance(s, Mapping)
+        ]
+        return SpatialMapResult(
+            bounds={"width_m": width_m, "height_m": height_m},
+            nodes=node_entries,
+            inferred_walls=walls,
+            floors=normalized_floors,
+            stairs=normalized_stairs,
+            node_floor_overrides=clean_overrides,
+            unassigned_nodes=sorted(unassigned_nodes),
+        )
 
     node_entries = [
         {"id": nid, "x": round(x, 3), "y": round(y, 3)}

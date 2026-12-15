@@ -121,6 +121,7 @@ def test_lovelace_card_registration_methods_and_theme_vars() -> None:
     _assert_balanced_js_delimiters(js_src)
 
     # Custom element & Lovelace card picker registration.
+    assert 'customElements.get("echomap-card")' in js_src
     assert 'customElements.define("echomap-card", EchoMapCard)' in js_src
     assert "window.customCards" in js_src
     for required_symbol in (
@@ -173,10 +174,77 @@ def test_lovelace_card_websocket_commands_match_backend() -> None:
     assert sub_cmd in js_src
     assert save_cmd in js_src
 
-    # Verify editable payload keys match websocket_api.py schema.
-    for payload_key in ("inferred_walls", "nodes"):
+    # Verify editable payload keys match websocket_api.py schema and callWS save payload.
+    save_block_match = re.search(
+        r"async _saveLayout\(\)\s*\{.*?await this\._hass\.callWS\(payload\);",
+        js_src,
+        flags=re.DOTALL,
+    )
+    assert save_block_match is not None
+    save_block = save_block_match.group(0)
+    for payload_key in (
+        "inferred_walls",
+        "nodes",
+        "node_floor_overrides",
+        "stairs",
+        "floors",
+    ):
         assert payload_key in ws_src
         assert payload_key in js_src
+        assert payload_key in save_block
+
+
+def test_lovelace_card_multifloor_2d_3d_and_editor_features() -> None:
+    js_src = _CARD_PATH.read_text(encoding="utf-8")
+
+    # 2D / 3D toggle and CSS 3D isometric stacked view primitives.
+    for iso_feature in (
+        "view-toggle",
+        "floor-bar",
+        "floor-tab",
+        "floor-count",
+        "preserve-3d",
+        "rotateX(",
+        "rotateZ(",
+        "translateZ(",
+        ".iso-floor-layer",
+        ".iso-stair-connector",
+        "_renderIsometric3d(",
+        "_getSortedFloors(",
+        "_selectFloor(",
+    ):
+        assert iso_feature in js_src
+
+    # Unassigned nodes pill outside edit mode, priority list & reassignment in edit mode.
+    for node_feature in (
+        "unassigned_nodes",
+        "unassigned-pill",
+        "prise sans étage",
+        "prises sans étage",
+        "Non assigné",
+        "_setNodeFloorOverride(",
+        "node_floor_overrides",
+        "_enterEditMode(",
+        "_cancelEditMode(",
+    ):
+        assert node_feature in js_src
+
+    # Stairs creation, floor selectors, drag-and-drop, and deletion.
+    for stair_feature in (
+        "+ Escalier",
+        "from_floor",
+        "to_floor",
+        "_addStairPortal(",
+        "_deleteStairPortal(",
+        'kind: "stair"',
+        "Supprimer",
+    ):
+        assert stair_feature in js_src
+
+    # Mono-floor backward compatibility: checks empty/absent floors cleanly.
+    assert "_isMultiFloor(" in js_src
+    assert "_belongsToFloor(" in js_src
+    assert "Array.isArray(raw) || raw.length === 0" in js_src
 
 
 def test_lovelace_card_js_syntax_with_node_if_available() -> None:

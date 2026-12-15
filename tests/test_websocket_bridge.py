@@ -107,12 +107,19 @@ def test_demo_simulator_produces_valid_moving_snapshots() -> None:
     assert set(last.keys()) == {
         "timestamp",
         "bounds",
+        "floors",
+        "stairs",
+        "node_floor_overrides",
+        "unassigned_nodes",
+        "nodes",
         "rooms",
         "inferred_walls",
         "targets",
     }
-    assert len(last["rooms"]) == 2
-    assert len(last["inferred_walls"]) == 1
+    assert len(last["floors"]) == 3
+    assert len(last["stairs"]) == 2
+    assert len(last["rooms"]) == 5
+    assert len(last["inferred_walls"]) == 2
     assert 1 <= len(last["targets"]) <= 2
 
     for target in last["targets"]:
@@ -120,6 +127,8 @@ def test_demo_simulator_produces_valid_moving_snapshots() -> None:
             "id",
             "x",
             "y",
+            "z",
+            "floor_id",
             "accuracy_m",
             "state",
             "area_id",
@@ -156,7 +165,7 @@ def test_engine_http_server_health_snapshot_and_layout_persistence(
 
             status, snap = await asyncio.to_thread(_http_json, f"{base_url}/snapshot")
             assert status == 200
-            assert len(snap["rooms"]) == 2
+            assert len(snap["rooms"]) == 5
             assert len(snap["targets"]) >= 1
 
             custom_layout = {
@@ -242,6 +251,11 @@ def test_websocket_subscribe_map_streams_from_engine_and_cleans_up(
                 assert set(evt["event"].keys()) == {
                     "timestamp",
                     "bounds",
+                    "floors",
+                    "stairs",
+                    "node_floor_overrides",
+                    "unassigned_nodes",
+                    "nodes",
                     "rooms",
                     "inferred_walls",
                     "targets",

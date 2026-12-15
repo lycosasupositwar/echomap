@@ -1,5 +1,5 @@
 name: EchoMap Engine
-version: "0.1.3"
+version: "0.1.4"
 slug: echomap_engine
 description: Spatial RF mapping engine and automatic integration installer for EchoMap
 url: https://github.com/echomap/echomap
