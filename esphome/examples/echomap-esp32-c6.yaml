@@ -1,0 +1,67 @@
+# =============================================================================
+# EchoMap — Nœud Wi-Fi CSI + IEEE 802.11mc FTM pour ESP32-C6 DevKitC-1 / Mini
+# =============================================================================
+# Architecture RISC-V Wi-Fi 6 (2,4 GHz).
+# IMPORTANT : gardez ce nœud dédié uniquement au Wi-Fi CSI/FTM (n'activez ni
+# Bluetooth Proxy, ni Zigbee/Thread sur cette même puce) afin d'éviter toute
+# contention sur la radio partagée 2,4 GHz.
+# =============================================================================
+
+substitutions:
+  node_name: echomap-cuisine-c6
+  friendly_name: "EchoMap Cuisine (ESP32-C6)"
+  room_name: "Cuisine"
+
+esphome:
+  name: ${node_name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-c6-devkitc-1
+  variant: esp32c6
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      # Activation obligatoire du Wi-Fi CSI et du protocole de distance 802.11mc FTM
+      CONFIG_ESP_WIFI_CSI_ENABLED: "y"
+      CONFIG_ESP_WIFI_FTM_ENABLE: "y"
+      CONFIG_ESP_WIFI_FTM_INITIATOR_SUPPORT: "y"
+      CONFIG_ESP_WIFI_FTM_RESPONDER_SUPPORT: "y"
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Désactive l'économie d'énergie Wi-Fi pour maintenir la cadence des paquets CSI
+  power_save_mode: none
+
+# Composant externe EchoMap chargé directement depuis le dépôt officiel
+external_components:
+  - source: github://lycosasupositwar/echomap@main
+    path: esphome/components
+    components: [csi_ftm_node]
+
+csi_ftm_node:
+  id: echomap_node
+  update_interval: 500ms
+  sample_window_size: 128
+  ftm_enabled: true
+  # Décommentez et renseignez la MAC d'un point d'accès ou d'un autre nœud FTM répondeur :
+  # ftm_peer_mac: "AA:BB:CC:DD:EE:FF"
+  ftm_frame_count: 16
+  ftm_burst_period: 2
+  variance_sensor:
+    name: "${room_name} CSI Variance"
+  low_freq_energy_sensor:
+    name: "${room_name} CSI Respiration"
+  ftm_distance_sensor:
+    name: "${room_name} FTM Distance"

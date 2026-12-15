@@ -1,0 +1,70 @@
+# =============================================================================
+# EchoMap — Nœud Wi-Fi CSI + IEEE 802.11mc FTM pour ESP32-S3 DevKitC-1
+# =============================================================================
+# Carte recommandée : ESP32-S3 (double cœur 240 MHz, antenne PCB WROOM-1).
+# Prérequis : copiez `secrets.yaml.example` vers `secrets.yaml` dans votre
+# dossier ESPHome et adaptez les valeurs ci-dessous pour chaque pièce/étage.
+# =============================================================================
+
+substitutions:
+  node_name: echomap-salon-s3
+  friendly_name: "EchoMap Salon (ESP32-S3)"
+  room_name: "Salon"
+
+esphome:
+  name: ${node_name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      # Activation obligatoire du Wi-Fi CSI et du protocole de distance 802.11mc FTM
+      CONFIG_ESP_WIFI_CSI_ENABLED: "y"
+      CONFIG_ESP_WIFI_FTM_ENABLE: "y"
+      CONFIG_ESP_WIFI_FTM_INITIATOR_SUPPORT: "y"
+      CONFIG_ESP_WIFI_FTM_RESPONDER_SUPPORT: "y"
+
+# Journalisation série / API (utilisée par ESPHome pour le diagnostic)
+logger:
+
+# API native Home Assistant chiffrée
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+# Mises à jour sans fil (OTA)
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Désactive l'économie d'énergie Wi-Fi afin d'assurer un flux CSI continu
+  power_save_mode: none
+
+# Composant externe EchoMap chargé directement depuis le dépôt officiel
+external_components:
+  - source: github://lycosasupositwar/echomap@main
+    path: esphome/components
+    components: [csi_ftm_node]
+
+# Configuration du nœud EchoMap CSI + FTM
+csi_ftm_node:
+  id: echomap_node
+  update_interval: 500ms
+  sample_window_size: 128
+  ftm_enabled: true
+  # Décommentez et renseignez la MAC d'un point d'accès ou d'un autre nœud FTM répondeur :
+  # ftm_peer_mac: "AA:BB:CC:DD:EE:FF"
+  ftm_frame_count: 16
+  ftm_burst_period: 2
+  variance_sensor:
+    name: "${room_name} CSI Variance"
+  low_freq_energy_sensor:
+    name: "${room_name} CSI Respiration"
+  ftm_distance_sensor:
+    name: "${room_name} FTM Distance"

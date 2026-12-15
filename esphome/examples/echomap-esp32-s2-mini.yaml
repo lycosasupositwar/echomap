@@ -1,0 +1,69 @@
+# =============================================================================
+# EchoMap — Nœud Wi-Fi CSI + IEEE 802.11mc FTM pour LOLIN / Wemos ESP32-S2 Mini
+# =============================================================================
+# Carte économique compatible Wi-Fi CSI et FTM (sans Bluetooth).
+#
+# ASTUCE PREMIER FLASH USB NATIF :
+# L'ESP32-S2 Mini utilise l'USB CDC natif sans puce UART externe. Pour le tout
+# premier flashage filaire, maintenez le bouton `0` (BOOT) enfoncé, effectuez
+# un appui court sur `RST`, puis relâchez `0` afin d'activer le mode bootloader.
+# =============================================================================
+
+substitutions:
+  node_name: echomap-chambre-s2
+  friendly_name: "EchoMap Chambre (ESP32-S2 Mini)"
+  room_name: "Chambre"
+
+esphome:
+  name: ${node_name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: lolin_s2_mini
+  variant: esp32s2
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      # Activation obligatoire du Wi-Fi CSI et du protocole de distance 802.11mc FTM
+      CONFIG_ESP_WIFI_CSI_ENABLED: "y"
+      CONFIG_ESP_WIFI_FTM_ENABLE: "y"
+      CONFIG_ESP_WIFI_FTM_INITIATOR_SUPPORT: "y"
+      CONFIG_ESP_WIFI_FTM_RESPONDER_SUPPORT: "y"
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Désactive l'économie d'énergie Wi-Fi pour préserver la régularité des mesures CSI
+  power_save_mode: none
+
+# Composant externe EchoMap chargé directement depuis le dépôt officiel
+external_components:
+  - source: github://lycosasupositwar/echomap@main
+    path: esphome/components
+    components: [csi_ftm_node]
+
+csi_ftm_node:
+  id: echomap_node
+  update_interval: 500ms
+  sample_window_size: 128
+  ftm_enabled: true
+  # Décommentez et renseignez la MAC d'un point d'accès ou d'un autre nœud FTM répondeur :
+  # ftm_peer_mac: "AA:BB:CC:DD:EE:FF"
+  ftm_frame_count: 16
+  ftm_burst_period: 2
+  variance_sensor:
+    name: "${room_name} CSI Variance"
+  low_freq_energy_sensor:
+    name: "${room_name} CSI Respiration"
+  ftm_distance_sensor:
+    name: "${room_name} FTM Distance"
