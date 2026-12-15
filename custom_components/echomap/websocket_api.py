@@ -70,6 +70,9 @@ if vol is not None:
         vol.Optional("nodes"): list,
         vol.Optional("rooms"): list,
         vol.Optional("bounds"): dict,
+        vol.Optional("node_floor_overrides"): dict,
+        vol.Optional("floors"): list,
+        vol.Optional("stairs"): list,
     }
 else:
     _SUBSCRIBE_SCHEMA = {"type": WS_TYPE_SUBSCRIBE_MAP}
@@ -130,7 +133,15 @@ async def ws_save_layout(
 
     layout_payload = {
         key: msg[key]
-        for key in ("inferred_walls", "nodes", "rooms", "bounds")
+        for key in (
+            "inferred_walls",
+            "nodes",
+            "rooms",
+            "bounds",
+            "node_floor_overrides",
+            "floors",
+            "stairs",
+        )
         if key in msg
     }
     result = await hub.async_save_layout(layout_payload)

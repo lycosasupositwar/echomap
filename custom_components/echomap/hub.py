@@ -22,7 +22,89 @@ from .const import (
 from .discovery import async_discover_ha_context, merge_discovery_with_options
 
 _LOGGER = logging.getLogger(__name__)
-_LAYOUT_KEYS = ("inferred_walls", "nodes", "rooms", "bounds")
+_LAYOUT_KEYS = (
+    "inferred_walls",
+    "nodes",
+    "rooms",
+    "bounds",
+    "node_floor_overrides",
+    "floors",
+    "stairs",
+)
+
+
+def _sanitize_floors_list(raw_floors: Any) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    if not isinstance(raw_floors, list):
+        return cleaned
+    for item in raw_floors:
+        if not isinstance(item, Mapping):
+            continue
+        floor_id = str(item.get("floor_id") or item.get("id") or "").strip()
+        if not floor_id:
+            continue
+        name = str(item.get("name") or floor_id).strip() or floor_id
+        try:
+            level = int(item.get("level", 0))
+        except (TypeError, ValueError):
+            level = 0
+        elev_val: float | None = None
+        if "elevation_m" in item and item["elevation_m"] is not None:
+            try:
+                parsed = float(item["elevation_m"])
+                if math.isfinite(parsed):
+                    elev_val = parsed
+            except (TypeError, ValueError):
+                elev_val = None
+        if elev_val is None:
+            elev_val = float(level) * 2.7
+        cleaned.append(
+            {
+                "floor_id": floor_id,
+                "name": name,
+                "level": level,
+                "elevation_m": round(elev_val, 3),
+            }
+        )
+    return cleaned
+
+
+def _sanitize_stairs_list(raw_stairs: Any) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    if not isinstance(raw_stairs, list):
+        return cleaned
+    for idx, item in enumerate(raw_stairs):
+        if not isinstance(item, Mapping):
+            continue
+        from_floor = str(item.get("from_floor") or "").strip()
+        to_floor = str(item.get("to_floor") or "").strip()
+        if not from_floor or not to_floor:
+            continue
+        try:
+            x = float(item["x"])
+            y = float(item["y"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        try:
+            radius_m = float(item.get("radius_m", 1.2))
+        except (TypeError, ValueError):
+            radius_m = 1.2
+        if not math.isfinite(radius_m) or radius_m <= 0.0:
+            radius_m = 1.2
+        stair_id = str(item.get("id") or f"stair_{idx}").strip() or f"stair_{idx}"
+        cleaned.append(
+            {
+                "id": stair_id,
+                "x": round(x, 3),
+                "y": round(y, 3),
+                "from_floor": from_floor,
+                "to_floor": to_floor,
+                "radius_m": round(max(0.1, radius_m), 3),
+            }
+        )
+    return cleaned
 
 
 def sanitize_layout_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -46,6 +128,22 @@ def sanitize_layout_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
                     continue
         if bounds:
             cleaned["bounds"] = bounds
+
+    raw_nfo = payload.get("node_floor_overrides")
+    if isinstance(raw_nfo, Mapping):
+        nfo: dict[str, str] = {}
+        for raw_nid, raw_fid in raw_nfo.items():
+            nid = str(raw_nid or "").strip()
+            fid = str(raw_fid).strip() if raw_fid is not None else ""
+            if nid and fid:
+                nfo[nid] = fid
+        cleaned["node_floor_overrides"] = nfo
+
+    if isinstance(payload.get("floors"), list):
+        cleaned["floors"] = _sanitize_floors_list(payload.get("floors"))
+
+    if isinstance(payload.get("stairs"), list):
+        cleaned["stairs"] = _sanitize_stairs_list(payload.get("stairs"))
 
     return cleaned
 
@@ -131,6 +229,8 @@ class EchoMapHub:
         self._person_listener_unsub: Callable[[], None] | None = None
         self._discovered_context: dict[str, Any] = {}
         self._entity_areas: dict[str, str] = {}
+        self._entity_floors: dict[str, str | None] = {}
+        self._area_floors: dict[str, str | None] = {}
         self._registry_unsubs: list[Callable[[], None]] = []
         self._rediscover_task: asyncio.Task[None] | None = None
 
@@ -144,6 +244,12 @@ class EchoMapHub:
         if not entity_id:
             return None
         return self._entity_areas.get(str(entity_id).strip())
+
+    def get_entity_floor(self, entity_id: str) -> str | None:
+        """Return the discovered HA floor_id associated with an entity_id, if known."""
+        if not entity_id:
+            return None
+        return self._entity_floors.get(str(entity_id).strip())
 
     @property
     def engine_url(self) -> str:
@@ -192,6 +298,42 @@ class EchoMapHub:
                     if isinstance(val, list)
                     else dict(val)
                 )
+
+        nfo = self._layout_overrides.get("node_floor_overrides")
+        if isinstance(nfo, Mapping) or "floors" in merged or "node_floor_overrides" in merged:
+            active_nfo = dict(nfo) if isinstance(nfo, Mapping) else dict(merged.get("node_floor_overrides") or {})
+            elev_by_floor: dict[str, float] = {}
+            for floor in merged.get("floors", []):
+                if isinstance(floor, Mapping) and floor.get("floor_id"):
+                    fid = str(floor["floor_id"])
+                    try:
+                        elev_by_floor[fid] = float(
+                            floor.get("elevation_m", float(floor.get("level", 0)) * 2.7)
+                        )
+                    except (TypeError, ValueError):
+                        elev_by_floor[fid] = 0.0
+
+            raw_nodes = merged.get("nodes")
+            if isinstance(raw_nodes, list):
+                updated_nodes: list[dict[str, Any]] = []
+                unassigned: list[str] = []
+                for node in raw_nodes:
+                    if not isinstance(node, Mapping):
+                        continue
+                    item = dict(node)
+                    nid = str(item.get("id") or "")
+                    base_floor = item.get("ha_floor_id", item.get("floor_id"))
+                    resolved_floor = active_nfo.get(nid) if nid in active_nfo else base_floor
+                    resolved_floor = str(resolved_floor).strip() if resolved_floor else None
+                    if resolved_floor or "floor_id" in item or isinstance(nfo, Mapping):
+                        item["floor_id"] = resolved_floor
+                        item["z"] = round(elev_by_floor.get(resolved_floor, 0.0), 3) if resolved_floor else 0.0
+                    if nid and not item.get("floor_id"):
+                        unassigned.append(nid)
+                    updated_nodes.append(item)
+                merged["nodes"] = updated_nodes
+                if "unassigned_nodes" in merged or isinstance(nfo, Mapping) or "floors" in merged:
+                    merged["unassigned_nodes"] = sorted(unassigned)
         return merged
 
     def _notify_subscribers(self, snapshot: dict[str, Any]) -> None:
@@ -292,8 +434,10 @@ class EchoMapHub:
     async def async_save_layout(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Persist manual layout adjustments to the Add-on and/or local HA storage."""
         sanitized = sanitize_layout_payload(payload)
-        self._layout_overrides = sanitized
-        self._save_local_layout(sanitized)
+        merged_overrides = dict(self._layout_overrides)
+        merged_overrides.update(sanitized)
+        self._layout_overrides = merged_overrides
+        self._save_local_layout(merged_overrides)
 
         synced_to_engine = False
         try:
@@ -312,7 +456,7 @@ class EchoMapHub:
         return {
             "saved": True,
             "synced_to_engine": synced_to_engine,
-            "layout": sanitized,
+            "layout": merged_overrides,
         }
 
     @property
@@ -492,9 +636,17 @@ class EchoMapHub:
             return {}
 
         payload: dict[str, Any] = {}
+        floors = ctx.get("floors", [])
+        if isinstance(floors, list) and floors:
+            payload["floors"] = [dict(f) for f in floors if isinstance(f, Mapping)]
+
         rooms = ctx.get("rooms", [])
         if isinstance(rooms, list) and rooms:
             payload["rooms"] = [dict(r) for r in rooms if isinstance(r, Mapping)]
+
+        nodes = ctx.get("nodes", [])
+        if isinstance(nodes, list) and nodes:
+            payload["nodes"] = [dict(n) for n in nodes if isinstance(n, Mapping)]
 
         states = getattr(self._hass, "states", None)
         get_state = getattr(states, "get", None)
@@ -519,6 +671,9 @@ class EchoMapHub:
                     area_id = self.get_entity_area(str(eid))
                     if area_id:
                         door_item["area_id"] = area_id
+                    floor_id = self.get_entity_floor(str(eid))
+                    if floor_id:
+                        door_item["floor_id"] = floor_id
                     door_events.append(door_item)
                 else:
                     attrs = getattr(state_obj, "attributes", None)
@@ -528,17 +683,19 @@ class EchoMapHub:
                         else None
                     )
                     area_id = self.get_entity_area(str(eid)) or attr_area or "default"
+                    floor_id = self.get_entity_floor(str(eid))
                     try:
                         power_w = float(raw_state)
                     except ValueError:
                         power_w = 20.0 if low_state in {"on", "true", "1"} else 0.0
-                    plug_states.append(
-                        {
-                            "entity_id": str(eid),
-                            "area_id": area_id,
-                            "power_w": power_w,
-                        }
-                    )
+                    plug_item: dict[str, Any] = {
+                        "entity_id": str(eid),
+                        "area_id": area_id,
+                        "power_w": power_w,
+                    }
+                    if floor_id is not None:
+                        plug_item["floor_id"] = floor_id
+                    plug_states.append(plug_item)
 
             for eid in ctx.get("csi_sensors", []):
                 state_obj = get_state(eid)
@@ -588,6 +745,8 @@ class EchoMapHub:
         )
         self._discovered_context = merged
         self._entity_areas = dict(merged.get("entity_areas", {}))
+        self._entity_floors = dict(merged.get("entity_floors", {}))
+        self._area_floors = dict(merged.get("area_floors", {}))
 
         if callable(on_updated):
             on_updated(merged)
@@ -635,7 +794,10 @@ class EchoMapHub:
 
         unsub_entity = async_listen("entity_registry_updated", _on_registry_event)
         unsub_area = async_listen("area_registry_updated", _on_registry_event)
-        local_unsubs = [u for u in (unsub_entity, unsub_area) if callable(u)]
+        unsub_floor = async_listen("floor_registry_updated", _on_registry_event)
+        local_unsubs = [
+            u for u in (unsub_entity, unsub_area, unsub_floor) if callable(u)
+        ]
         self._registry_unsubs.extend(local_unsubs)
 
         def _unsub_all() -> None:
