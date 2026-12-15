@@ -13,6 +13,10 @@ map:
 options:
   log_level: info
   lqi_poll_interval_seconds: 900
+  demo_mode: true
+  port: 8765
 schema:
   log_level: list(debug|info|warning|error)
   lqi_poll_interval_seconds: int(60,86400)
+  demo_mode: bool
+  port: int(1024,65535)

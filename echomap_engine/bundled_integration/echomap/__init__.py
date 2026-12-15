@@ -1,4 +1,4 @@
-"""EchoMap Home Assistant integration (Phase 1)."""
+"""EchoMap Home Assistant integration (Phase 1 + Phase 4 WebSocket bridge)."""
 
 from __future__ import annotations
 
@@ -14,12 +14,19 @@ from homeassistant.helpers.event import async_track_state_change_event
 
 from .const import (
     CONF_DETERMINISTIC_ENTITIES,
+    CONF_ENGINE_URL,
+    CONF_POLL_INTERVAL,
     DATA_DETERMINISTIC_UNSUB,
     DATA_FRONTEND_REGISTERED,
+    DATA_HUB,
+    DEFAULT_ENGINE_URL,
+    DEFAULT_POLL_INTERVAL_SECONDS,
     DOMAIN,
     FRONTEND_CARD_URL,
     FRONTEND_URL_BASE,
 )
+from .hub import EchoMapHub
+from .websocket_api import async_register_websocket_commands
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -72,11 +79,23 @@ def async_register_deterministic_listener(
 
 
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
-    """Set up the EchoMap component (Phase 1)."""
+    """Set up the EchoMap component and real-time WebSocket bridge."""
     domain_data = hass.data.setdefault(DOMAIN, {})
     await _async_register_frontend(hass)
 
     domain_conf = config.get(DOMAIN, {})
+    engine_url = str(domain_conf.get(CONF_ENGINE_URL, DEFAULT_ENGINE_URL))
+    poll_interval = float(
+        domain_conf.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL_SECONDS)
+    )
+    hub = EchoMapHub(hass, engine_url=engine_url, poll_interval_s=poll_interval)
+    domain_data[DATA_HUB] = hub
+    await async_register_websocket_commands(hass)
+
+    bus = getattr(hass, "bus", None)
+    if bus is not None and hasattr(bus, "async_listen_once"):
+        bus.async_listen_once("homeassistant_stop", hub.async_stop)
+
     deterministic_entities = domain_conf.get(CONF_DETERMINISTIC_ENTITIES, [])
     if deterministic_entities:
 
@@ -94,5 +113,5 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
             hass, deterministic_entities, _on_deterministic_event
         )
 
-    domain_data["phase"] = 1
+    domain_data["phase"] = 4
     return True

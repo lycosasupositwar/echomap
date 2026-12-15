@@ -1,0 +1,244 @@
+"""Ephemeral real-time hub bridging the EchoMap engine to Home Assistant."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Mapping
+from urllib import error as urllib_error, request as urllib_request
+
+from .const import DEFAULT_ENGINE_URL, DEFAULT_POLL_INTERVAL_SECONDS
+
+_LOGGER = logging.getLogger(__name__)
+_LAYOUT_KEYS = ("inferred_walls", "nodes", "rooms", "bounds")
+
+
+def sanitize_layout_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract supported manual layout override keys cleanly."""
+    cleaned: dict[str, Any] = {}
+    for key in ("inferred_walls", "nodes", "rooms"):
+        raw = payload.get(key)
+        if isinstance(raw, list):
+            cleaned[key] = [dict(item) for item in raw if isinstance(item, Mapping)]
+
+    raw_bounds = payload.get("bounds")
+    if isinstance(raw_bounds, Mapping):
+        bounds: dict[str, float] = {}
+        for dim in ("width_m", "height_m"):
+            if dim in raw_bounds:
+                try:
+                    val = float(raw_bounds[dim])
+                    if math.isfinite(val) and val >= 0.0:
+                        bounds[dim] = round(val, 3)
+                except (TypeError, ValueError):
+                    continue
+        if bounds:
+            cleaned["bounds"] = bounds
+
+    return cleaned
+
+
+async def _default_http_get(url: str) -> dict[str, Any]:
+    def _do_get() -> dict[str, Any]:
+        req = urllib_request.Request(url, method="GET")
+        with urllib_request.urlopen(req, timeout=2.0) as resp:
+            raw = resp.read().decode("utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("Engine response must be a JSON object")
+        return data
+
+    return await asyncio.to_thread(_do_get)
+
+
+async def _default_http_post(url: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    body = json.dumps(payload).encode("utf-8")
+
+    def _do_post() -> dict[str, Any]:
+        req = urllib_request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib_request.urlopen(req, timeout=2.0) as resp:
+            raw = resp.read().decode("utf-8")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {"status": "ok"}
+
+    return await asyncio.to_thread(_do_post)
+
+
+def _resolve_default_storage_path(hass: Any) -> Path | None:
+    config = getattr(hass, "config", None)
+    path_fn = getattr(config, "path", None)
+    if callable(path_fn):
+        try:
+            return Path(path_fn(".storage", "echomap_layout.json"))
+        except Exception:
+            return None
+    return None
+
+
+class EchoMapHub:
+    """In-memory streaming hub (2-5 Hz) without Recorder state persistence."""
+
+    def __init__(
+        self,
+        hass: Any,
+        *,
+        engine_url: str = DEFAULT_ENGINE_URL,
+        poll_interval_s: float = DEFAULT_POLL_INTERVAL_SECONDS,
+        layout_storage_path: Path | None = None,
+        http_get: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
+        http_post: Callable[[str, Mapping[str, Any]], Awaitable[dict[str, Any]]]
+        | None = None,
+    ) -> None:
+        self._hass = hass
+        self._engine_url = str(engine_url).rstrip("/")
+        self._poll_interval_s = max(0.02, min(0.5, float(poll_interval_s)))
+        self._storage_path = (
+            Path(layout_storage_path)
+            if layout_storage_path is not None
+            else _resolve_default_storage_path(hass)
+        )
+        self._http_get = http_get or _default_http_get
+        self._http_post = http_post or _default_http_post
+
+        self._subscribers: set[Callable[[dict[str, Any]], None]] = set()
+        self._poll_task: asyncio.Task[None] | None = None
+        self._latest_snapshot: dict[str, Any] | None = None
+        self._layout_overrides: dict[str, Any] = self._load_local_layout()
+
+    @property
+    def latest_snapshot(self) -> dict[str, Any] | None:
+        """Return the most recent spatial snapshot in memory."""
+        return dict(self._latest_snapshot) if self._latest_snapshot is not None else None
+
+    @property
+    def layout_overrides(self) -> dict[str, Any]:
+        """Return a shallow copy of locally cached layout overrides."""
+        return dict(self._layout_overrides)
+
+    def _load_local_layout(self) -> dict[str, Any]:
+        if self._storage_path is None or not self._storage_path.exists():
+            return {}
+        try:
+            raw = json.loads(self._storage_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        if not isinstance(raw, Mapping):
+            return {}
+        return sanitize_layout_payload(raw)
+
+    def _save_local_layout(self, layout: Mapping[str, Any]) -> None:
+        if self._storage_path is None:
+            return
+        self._storage_path.parent.mkdir(parents=True, exist_ok=True)
+        self._storage_path.write_text(json.dumps(layout, indent=2), encoding="utf-8")
+
+    def _apply_overrides(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+        merged = dict(snapshot)
+        for key in _LAYOUT_KEYS:
+            if key in self._layout_overrides:
+                val = self._layout_overrides[key]
+                merged[key] = (
+                    [dict(item) for item in val]
+                    if isinstance(val, list)
+                    else dict(val)
+                )
+        return merged
+
+    def _notify_subscribers(self, snapshot: dict[str, Any]) -> None:
+        for callback in list(self._subscribers):
+            try:
+                callback(snapshot)
+            except Exception as err:  # pragma: no cover - subscriber isolation
+                _LOGGER.debug("EchoMap subscriber callback failed: %s", err)
+
+    async def async_fetch_snapshot(self) -> dict[str, Any]:
+        """Fetch one snapshot from the engine HTTP endpoint and notify subscribers."""
+        url = f"{self._engine_url}/snapshot"
+        snapshot = await self._http_get(url)
+        if self._layout_overrides:
+            snapshot = self._apply_overrides(snapshot)
+        self._latest_snapshot = snapshot
+        self._notify_subscribers(snapshot)
+        return snapshot
+
+    async def async_subscribe(
+        self,
+        callback: Callable[[dict[str, Any]], None],
+        *,
+        emit_initial: bool = False,
+    ) -> Callable[[], None]:
+        """Subscribe a listener to 2-5 Hz map snapshots."""
+        self._subscribers.add(callback)
+        if emit_initial and self._latest_snapshot is not None:
+            callback(self._latest_snapshot)
+
+        if self._poll_task is None or self._poll_task.done():
+            self._poll_task = asyncio.create_task(self._poll_loop())
+
+        def _unsubscribe() -> None:
+            self._subscribers.discard(callback)
+            if not self._subscribers and self._poll_task is not None:
+                self._poll_task.cancel()
+                self._poll_task = None
+
+        return _unsubscribe
+
+    async def _poll_loop(self) -> None:
+        try:
+            while self._subscribers:
+                try:
+                    await self.async_fetch_snapshot()
+                except (OSError, urllib_error.URLError, ValueError, TimeoutError) as err:
+                    _LOGGER.debug("EchoMap engine poll failed: %s", err)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:  # pragma: no cover - defensive loop guard
+                    _LOGGER.debug("Unexpected EchoMap poll error: %s", err)
+                await asyncio.sleep(self._poll_interval_s)
+        except asyncio.CancelledError:
+            return
+
+    async def async_save_layout(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Persist manual layout adjustments to the Add-on and/or local HA storage."""
+        sanitized = sanitize_layout_payload(payload)
+        self._layout_overrides = sanitized
+        self._save_local_layout(sanitized)
+
+        synced_to_engine = False
+        try:
+            await self._http_post(f"{self._engine_url}/layout", sanitized)
+            synced_to_engine = True
+        except Exception as err:
+            _LOGGER.warning(
+                "Could not sync layout overrides to engine (%s); kept local HA copy.",
+                err,
+            )
+
+        if self._latest_snapshot is not None:
+            self._latest_snapshot = self._apply_overrides(self._latest_snapshot)
+            self._notify_subscribers(self._latest_snapshot)
+
+        return {
+            "saved": True,
+            "synced_to_engine": synced_to_engine,
+            "layout": sanitized,
+        }
+
+    async def async_stop(self, *_args: Any) -> None:
+        """Stop background polling and clear active subscribers."""
+        self._subscribers.clear()
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            try:
+                await self._poll_task
+            except asyncio.CancelledError:
+                pass
+            self._poll_task = None

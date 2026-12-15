@@ -1,10 +1,11 @@
-"""EchoMap Engine entrypoint (Phase 1 + Phase 2 + Phase 3 tracking)."""
+"""EchoMap Engine entrypoint (Phase 1–4 server, demo simulator & tracking)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import math
 import signal
 import time
 from pathlib import Path
@@ -13,16 +14,20 @@ from typing import Any, Mapping, Sequence
 try:
     from .map_solver import RadioPropagationModel, build_spatial_map
     from .particle_tracker import DoorEvent, ParticleTracker, PlugState, RadioLink
+    from .server import DEFAULT_LAYOUT_OVERRIDES_PATH, EchoMapEngineServer
     from .walkthrough import WalkthroughSession
 except ImportError:
     from map_solver import RadioPropagationModel, build_spatial_map
     from particle_tracker import DoorEvent, ParticleTracker, PlugState, RadioLink
+    from server import DEFAULT_LAYOUT_OVERRIDES_PATH, EchoMapEngineServer
     from walkthrough import WalkthroughSession
 
 OPTIONS_PATH = Path("/data/options.json")
 DEFAULT_OPTIONS: dict[str, Any] = {
     "log_level": "info",
     "lqi_poll_interval_seconds": 900,
+    "demo_mode": True,
+    "port": 8765,
 }
 
 _LOGGER = logging.getLogger("echomap_engine")
@@ -140,13 +145,123 @@ def step_tracking(
     }
 
 
-async def run_engine() -> None:
-    """Run the Phase 1 engine lifecycle until shutdown signal."""
-    options = load_options()
+class DemoScenarioSimulator:
+    """Simulated 2-room, 1-wall, 1-2 target scenario for out-of-the-box demo mode."""
+
+    def __init__(
+        self,
+        *,
+        num_targets: int = 2,
+        tick_hz: float = 4.0,
+        seed: int = 42,
+    ) -> None:
+        self.num_targets = max(1, min(2, int(num_targets)))
+        self.tick_hz = max(2.0, min(5.0, float(tick_hz)))
+        self._bounds = {"width_m": 11.5, "height_m": 4.8}
+        self._rooms: list[dict[str, Any]] = [
+            {
+                "area_id": "salon",
+                "name": "Salon",
+                "polygon": [[0.0, 0.0], [6.2, 0.0], [6.2, 4.8], [0.0, 4.8], [0.0, 0.0]],
+            },
+            {
+                "area_id": "cuisine",
+                "name": "Cuisine",
+                "polygon": [[6.2, 0.0], [11.5, 0.0], [11.5, 4.8], [6.2, 4.8], [6.2, 0.0]],
+            },
+        ]
+        self._walls: list[dict[str, Any]] = [
+            {
+                "id": "wall_salon_cuisine",
+                "from": [6.2, 0.0],
+                "to": [6.2, 3.1],
+                "attenuation_db": 18.5,
+                "type": "load_bearing",
+                "area_ids": ["salon", "cuisine"],
+            }
+        ]
+        self._nodes: dict[str, tuple[float, float]] = {
+            "esp_salon_1": (0.8, 0.8),
+            "esp_salon_2": (5.4, 4.0),
+            "esp_cuisine_1": (6.9, 0.8),
+            "esp_cuisine_2": (10.7, 4.0),
+        }
+        self._tracker = ParticleTracker(
+            num_particles=180,
+            csi_only_spawn_confirm_steps=1,
+            seed=seed,
+        )
+        self._step_idx = 0
+
+    def next_snapshot(self, timestamp: float | None = None) -> dict[str, Any]:
+        """Advance the demo simulation by one tick and return the tracking snapshot."""
+        dt = 1.0 / self.tick_hz
+        ts = float(time.time() if timestamp is None else timestamp)
+        phase = self._step_idx * dt * 0.75
+        self._step_idx += 1
+
+        x1 = 3.1 + 1.6 * math.sin(phase)
+        y1 = 2.4 + 1.1 * math.cos(phase * 0.8)
+        links: list[RadioLink] = [
+            RadioLink(
+                link_id="demo_salon",
+                start=(max(0.4, x1 - 0.6), max(0.4, y1 - 0.8)),
+                end=(min(5.8, x1 + 0.6), min(4.4, y1 + 0.8)),
+                intensity=2.4,
+                kind="csi",
+            )
+        ]
+
+        if self.num_targets >= 2:
+            x2 = 8.85 + 1.4 * math.cos(phase * 0.65)
+            y2 = 2.4 + 1.1 * math.sin(phase * 0.9)
+            links.append(
+                RadioLink(
+                    link_id="demo_cuisine",
+                    start=(max(6.6, x2 - 0.6), max(0.4, y2 - 0.8)),
+                    end=(min(11.1, x2 + 0.6), min(4.4, y2 + 0.8)),
+                    intensity=2.3,
+                    kind="zigbee",
+                )
+            )
+
+        return step_tracking(
+            self._tracker,
+            bounds=self._bounds,
+            rooms=self._rooms,
+            inferred_walls=self._walls,
+            node_positions=self._nodes,
+            radio_links=links,
+            timestamp=ts,
+        )
+
+
+async def run_engine(
+    *,
+    options_path: Path = OPTIONS_PATH,
+    layout_path: Path = DEFAULT_LAYOUT_OVERRIDES_PATH,
+) -> None:
+    """Run the EchoMap engine HTTP server and optional demo tracking loop."""
+    options = load_options(options_path)
     configure_logging(str(options.get("log_level", "info")))
     poll_interval = int(options.get("lqi_poll_interval_seconds", 900))
+    demo_mode = bool(options.get("demo_mode", True))
+    port = int(options.get("port", 8765))
+
+    simulator = DemoScenarioSimulator() if demo_mode else None
+    server = EchoMapEngineServer(
+        host="0.0.0.0",
+        port=port,
+        layout_path=layout_path,
+    )
+    if simulator is not None:
+        server.update_snapshot(simulator.next_snapshot())
+
+    await server.start()
     _LOGGER.info(
-        "EchoMap Engine (Phase 1) started with lqi_poll_interval_seconds=%s.",
+        "EchoMap Engine started on port %s (demo_mode=%s, lqi_poll_interval_seconds=%s).",
+        server.bound_port,
+        demo_mode,
         poll_interval,
     )
 
@@ -160,8 +275,20 @@ async def run_engine() -> None:
             # Windows event loops do not support add_signal_handler.
             pass
 
-    await stop_event.wait()
-    _LOGGER.info("EchoMap Engine stopped cleanly.")
+    try:
+        if simulator is not None:
+            tick_interval = 1.0 / simulator.tick_hz
+            while not stop_event.is_set():
+                server.update_snapshot(simulator.next_snapshot())
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=tick_interval)
+                except asyncio.TimeoutError:
+                    continue
+        else:
+            await stop_event.wait()
+    finally:
+        await server.stop()
+        _LOGGER.info("EchoMap Engine stopped cleanly.")
 
 
 def main() -> None:
