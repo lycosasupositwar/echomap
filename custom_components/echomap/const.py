@@ -9,17 +9,25 @@ FRONTEND_CARD_FILENAME = "echomap-card.js"
 FRONTEND_CARD_URL = f"{FRONTEND_URL_BASE}/{FRONTEND_CARD_FILENAME}"
 
 DEFAULT_LQI_POLL_INTERVAL = 900
-DEFAULT_ENGINE_URL = "http://localhost:8765"
+DEFAULT_ENGINE_URL = "http://127.0.0.1:8765"
 DEFAULT_POLL_INTERVAL_SECONDS = 0.25
 
+PLATFORMS: tuple[str, ...] = ("device_tracker", "binary_sensor")
+
+CONF_CSI_SENSORS = "csi_sensors"
 CONF_DETERMINISTIC_ENTITIES = "deterministic_entities"
 CONF_ENGINE_URL = "engine_url"
 CONF_POLL_INTERVAL = "poll_interval"
+CONF_ROOM_ENTITIES = "room_entities"
 
+DATA_ENTRIES = "entries"
 DATA_FRONTEND_REGISTERED = "frontend_registered"
 DATA_DETERMINISTIC_UNSUB = "deterministic_unsub"
 DATA_HUB = "hub"
 DATA_WS_REGISTERED = "ws_registered"
+DATA_ZONE_TRACKER_UNSUB = "zone_tracker_unsub"
+
+EVENT_ZONE_CROSSED = "echomap_zone_crossed"
 
 WS_TYPE_SUBSCRIBE_MAP = "echomap/subscribe_map"
 WS_TYPE_SAVE_LAYOUT = "echomap/save_layout"

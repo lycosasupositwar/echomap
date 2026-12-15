@@ -1,4 +1,4 @@
-"""EchoMap Home Assistant integration (Phase 1 + Phase 4 WebSocket bridge)."""
+"""EchoMap Home Assistant integration (Phase 5 ConfigEntry + platforms + WS bridge)."""
 
 from __future__ import annotations
 
@@ -6,17 +6,62 @@ import logging
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from homeassistant.components.frontend import add_extra_js_url
-from homeassistant.components.http import StaticPathConfig
-from homeassistant.core import Event, HomeAssistant, callback
-from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers.event import async_track_state_change_event
+try:
+    from homeassistant.components.frontend import add_extra_js_url
+    from homeassistant.components.http import StaticPathConfig
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.core import Event, HomeAssistant, callback
+    from homeassistant.helpers import config_validation as cv
+    from homeassistant.helpers.event import async_track_state_change_event
+except ImportError:  # pragma: no cover - lightweight fallback for unit tests
+    ConfigEntry = Any  # type: ignore[misc,assignment]
+    Event = Any  # type: ignore[misc,assignment]
+    HomeAssistant = Any  # type: ignore[misc,assignment]
+
+    def callback(func: Callable[..., Any]) -> Callable[..., Any]:
+        return func
+
+    class StaticPathConfig:  # type: ignore[no-redef]
+        """Fallback StaticPathConfig for environments without Home Assistant."""
+
+        def __init__(
+            self, *, url_path: str, path: str, cache_headers: bool = False
+        ) -> None:
+            self.url_path = url_path
+            self.path = path
+            self.cache_headers = cache_headers
+
+    def add_extra_js_url(hass: Any, url: str) -> None:  # type: ignore[misc]
+        urls = hass.data.setdefault("_extra_js_urls", [])
+        if url not in urls:
+            urls.append(url)
+
+    def async_track_state_change_event(  # type: ignore[misc]
+        hass: Any, entity_ids: Iterable[str], action: Callable[[Any], Any]
+    ) -> Callable[[], None]:
+        tracked = hass.data.setdefault("_tracked_state_listeners", [])
+        record = (list(entity_ids), action)
+        tracked.append(record)
+
+        def _unsub() -> None:
+            if record in tracked:
+                tracked.remove(record)
+
+        return _unsub
+
+    class _FallbackCV:
+        @staticmethod
+        def config_entry_only_config_schema(domain: str) -> dict[str, str]:
+            return {domain: "config_entry_only"}
+
+    cv = _FallbackCV()  # type: ignore[assignment]
 
 from .const import (
     CONF_DETERMINISTIC_ENTITIES,
     CONF_ENGINE_URL,
     CONF_POLL_INTERVAL,
     DATA_DETERMINISTIC_UNSUB,
+    DATA_ENTRIES,
     DATA_FRONTEND_REGISTERED,
     DATA_HUB,
     DEFAULT_ENGINE_URL,
@@ -24,13 +69,14 @@ from .const import (
     DOMAIN,
     FRONTEND_CARD_URL,
     FRONTEND_URL_BASE,
+    PLATFORMS,
 )
 from .hub import EchoMapHub
 from .websocket_api import async_register_websocket_commands
 
 _LOGGER = logging.getLogger(__name__)
 
-CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 async def _async_register_frontend(hass: HomeAssistant) -> None:
@@ -40,15 +86,17 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
         return
 
     frontend_dir = Path(__file__).parent / "frontend"
-    await hass.http.async_register_static_paths(
-        [
-            StaticPathConfig(
-                url_path=FRONTEND_URL_BASE,
-                path=str(frontend_dir),
-                cache_headers=False,
-            )
-        ]
-    )
+    http = getattr(hass, "http", None)
+    if http is not None and hasattr(http, "async_register_static_paths"):
+        await http.async_register_static_paths(
+            [
+                StaticPathConfig(
+                    url_path=FRONTEND_URL_BASE,
+                    path=str(frontend_dir),
+                    cache_headers=False,
+                )
+            ]
+        )
     add_extra_js_url(hass, FRONTEND_CARD_URL)
     domain_data[DATA_FRONTEND_REGISTERED] = True
     _LOGGER.debug("Registered EchoMap frontend asset at %s", FRONTEND_CARD_URL)
@@ -72,31 +120,44 @@ def async_register_deterministic_listener(
     )
     unsubs.append(unsub)
     _LOGGER.debug(
-        "Subscribed to %d deterministic entities for EchoMap Phase 1.",
+        "Subscribed to %d deterministic entities for EchoMap.",
         len(watched_entities),
     )
     return unsub
 
 
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
-    """Set up the EchoMap component and real-time WebSocket bridge."""
+    """Set up global EchoMap Lovelace assets and WebSocket commands."""
+    hass.data.setdefault(DOMAIN, {})
+    await _async_register_frontend(hass)
+    await async_register_websocket_commands(hass)
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up EchoMap from a UI ConfigEntry."""
     domain_data = hass.data.setdefault(DOMAIN, {})
     await _async_register_frontend(hass)
-
-    domain_conf = config.get(DOMAIN, {})
-    engine_url = str(domain_conf.get(CONF_ENGINE_URL, DEFAULT_ENGINE_URL))
-    poll_interval = float(
-        domain_conf.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL_SECONDS)
-    )
-    hub = EchoMapHub(hass, engine_url=engine_url, poll_interval_s=poll_interval)
-    domain_data[DATA_HUB] = hub
     await async_register_websocket_commands(hass)
 
-    bus = getattr(hass, "bus", None)
-    if bus is not None and hasattr(bus, "async_listen_once"):
-        bus.async_listen_once("homeassistant_stop", hub.async_stop)
+    entry_data = dict(getattr(entry, "data", {}) or {})
+    entry_options = dict(getattr(entry, "options", {}) or {})
 
-    deterministic_entities = domain_conf.get(CONF_DETERMINISTIC_ENTITIES, [])
+    engine_url = str(entry_data.get(CONF_ENGINE_URL, DEFAULT_ENGINE_URL))
+    poll_interval = float(
+        entry_options.get(
+            CONF_POLL_INTERVAL,
+            entry_data.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL_SECONDS),
+        )
+    )
+
+    hub = EchoMapHub(hass, engine_url=engine_url, poll_interval_s=poll_interval)
+    unsubs: list[Callable[[], None]] = []
+    entries_store: dict[str, dict[str, Any]] = domain_data.setdefault(DATA_ENTRIES, {})
+    entries_store[entry.entry_id] = {"hub": hub, "unsubs": unsubs}
+    domain_data[DATA_HUB] = hub
+
+    deterministic_entities = entry_options.get(CONF_DETERMINISTIC_ENTITIES, [])
     if deterministic_entities:
 
         @callback
@@ -109,9 +170,67 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
                 new_state.state if new_state is not None else None,
             )
 
-        async_register_deterministic_listener(
+        det_unsub = async_register_deterministic_listener(
             hass, deterministic_entities, _on_deterministic_event
         )
+        unsubs.append(det_unsub)
 
-    domain_data["phase"] = 4
+    bus = getattr(hass, "bus", None)
+    if bus is not None and hasattr(bus, "async_listen_once"):
+        stop_unsub = bus.async_listen_once("homeassistant_stop", hub.async_stop)
+        if callable(stop_unsub):
+            unsubs.append(stop_unsub)
+
+    if hasattr(entry, "add_update_listener"):
+        update_unsub = entry.add_update_listener(async_reload_entry)
+        if callable(update_unsub):
+            if hasattr(entry, "async_on_unload"):
+                entry.async_on_unload(update_unsub)
+            else:
+                unsubs.append(update_unsub)
+
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    domain_data["phase"] = 5
+    return True
+
+
+async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload EchoMap when ConfigEntry options are updated."""
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Unload EchoMap platforms, listeners, and streaming hub."""
+    unload_ok = bool(
+        await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    )
+    if not unload_ok:
+        return False
+
+    domain_data = hass.data.get(DOMAIN, {})
+    entries_store = domain_data.get(DATA_ENTRIES, {})
+    entry_record = entries_store.pop(entry.entry_id, None)
+
+    if entry_record is not None:
+        det_unsubs: list[Callable[[], None]] = domain_data.get(
+            DATA_DETERMINISTIC_UNSUB, []
+        )
+        for unsub in entry_record.get("unsubs", []):
+            try:
+                unsub()
+            except Exception:  # pragma: no cover - defensive cleanup
+                pass
+            if unsub in det_unsubs:
+                det_unsubs.remove(unsub)
+
+        hub = entry_record.get("hub")
+        if hub is not None:
+            await hub.async_stop()
+            if domain_data.get(DATA_HUB) is hub:
+                if entries_store:
+                    next_record = next(iter(entries_store.values()))
+                    domain_data[DATA_HUB] = next_record.get("hub")
+                else:
+                    domain_data.pop(DATA_HUB, None)
+
     return True

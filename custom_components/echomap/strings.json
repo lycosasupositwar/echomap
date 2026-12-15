@@ -1,3 +1,39 @@
 {
-  "title": "EchoMap"
+  "title": "EchoMap",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to EchoMap Engine",
+        "description": "Configure the EchoMap Add-on engine endpoint and spatial update interval.",
+        "data": {
+          "engine_url": "Engine URL",
+          "poll_interval": "Refresh interval (seconds)"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "Enter a valid HTTP or HTTPS URL (for example http://127.0.0.1:8765).",
+      "invalid_poll_interval": "Refresh interval must be between 0.02 and 5.0 seconds."
+    },
+    "abort": {
+      "already_configured": "This EchoMap engine URL is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "EchoMap Options",
+        "description": "Adjust refresh timing and associate room, Zigbee, and CSI sensor entities.",
+        "data": {
+          "poll_interval": "Refresh interval (seconds)",
+          "room_entities": "Room or subzone entities",
+          "deterministic_entities": "Zigbee door, window, or power plug entities",
+          "csi_sensors": "Wi-Fi CSI sensor entities"
+        }
+      }
+    },
+    "error": {
+      "invalid_poll_interval": "Refresh interval must be between 0.02 and 5.0 seconds."
+    }
+  }
 }

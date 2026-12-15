@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 from urllib import error as urllib_error, request as urllib_request
 
-from .const import DEFAULT_ENGINE_URL, DEFAULT_POLL_INTERVAL_SECONDS
+from .const import (
+    DEFAULT_ENGINE_URL,
+    DEFAULT_POLL_INTERVAL_SECONDS,
+    EVENT_ZONE_CROSSED,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _LAYOUT_KEYS = ("inferred_walls", "nodes", "rooms", "bounds")
@@ -111,7 +115,18 @@ class EchoMapHub:
         self._subscribers: set[Callable[[dict[str, Any]], None]] = set()
         self._poll_task: asyncio.Task[None] | None = None
         self._latest_snapshot: dict[str, Any] | None = None
+        self._target_areas: dict[str, str | None] = {}
         self._layout_overrides: dict[str, Any] = self._load_local_layout()
+
+    @property
+    def engine_url(self) -> str:
+        """Return the configured EchoMap Add-on engine URL."""
+        return self._engine_url
+
+    @property
+    def poll_interval_s(self) -> float:
+        """Return the configured polling interval in seconds."""
+        return self._poll_interval_s
 
     @property
     def latest_snapshot(self) -> dict[str, Any] | None:
@@ -159,15 +174,56 @@ class EchoMapHub:
             except Exception as err:  # pragma: no cover - subscriber isolation
                 _LOGGER.debug("EchoMap subscriber callback failed: %s", err)
 
+    def _detect_zone_crossings(self, snapshot: Mapping[str, Any]) -> None:
+        targets = snapshot.get("targets", [])
+        if not isinstance(targets, list):
+            return
+        timestamp = snapshot.get("timestamp")
+        bus = getattr(self._hass, "bus", None)
+        async_fire = getattr(bus, "async_fire", None)
+
+        for target in targets:
+            if not isinstance(target, Mapping):
+                continue
+            raw_id = target.get("id")
+            if not raw_id:
+                continue
+            target_id = str(raw_id)
+            raw_zone = target.get("subzone_id") or target.get("area_id")
+            new_area = str(raw_zone).strip() if raw_zone else None
+
+            if target_id in self._target_areas:
+                prev_area = self._target_areas[target_id]
+                if prev_area != new_area and callable(async_fire):
+                    async_fire(
+                        EVENT_ZONE_CROSSED,
+                        {
+                            "target_id": target_id,
+                            "from_area": prev_area,
+                            "to_area": new_area,
+                            "timestamp": timestamp,
+                        },
+                    )
+
+            self._target_areas[target_id] = new_area
+
+    def ingest_snapshot(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+        """Apply layout overrides, detect zone crossings, and notify listeners."""
+        merged = (
+            self._apply_overrides(snapshot)
+            if self._layout_overrides
+            else dict(snapshot)
+        )
+        self._latest_snapshot = merged
+        self._detect_zone_crossings(merged)
+        self._notify_subscribers(merged)
+        return merged
+
     async def async_fetch_snapshot(self) -> dict[str, Any]:
         """Fetch one snapshot from the engine HTTP endpoint and notify subscribers."""
         url = f"{self._engine_url}/snapshot"
         snapshot = await self._http_get(url)
-        if self._layout_overrides:
-            snapshot = self._apply_overrides(snapshot)
-        self._latest_snapshot = snapshot
-        self._notify_subscribers(snapshot)
-        return snapshot
+        return self.ingest_snapshot(snapshot)
 
     async def async_subscribe(
         self,
@@ -235,6 +291,7 @@ class EchoMapHub:
     async def async_stop(self, *_args: Any) -> None:
         """Stop background polling and clear active subscribers."""
         self._subscribers.clear()
+        self._target_areas.clear()
         if self._poll_task is not None:
             self._poll_task.cancel()
             try:

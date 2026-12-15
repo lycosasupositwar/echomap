@@ -1,3 +1,39 @@
 {
-  "title": "EchoMap"
+  "title": "EchoMap",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connexion au moteur EchoMap",
+        "description": "Configurez l'adresse du moteur Add-on EchoMap et l'intervalle de rafraîchissement spatial.",
+        "data": {
+          "engine_url": "URL du moteur",
+          "poll_interval": "Intervalle de rafraîchissement (secondes)"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "Saisissez une URL HTTP ou HTTPS valide (ex. http://127.0.0.1:8765).",
+      "invalid_poll_interval": "L'intervalle de rafraîchissement doit être compris entre 0.02 et 5.0 secondes."
+    },
+    "abort": {
+      "already_configured": "Cette URL du moteur EchoMap est déjà configurée."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Options EchoMap",
+        "description": "Ajustez la fréquence de rafraîchissement et associez les entités de pièces, capteurs Zigbee et capteurs CSI.",
+        "data": {
+          "poll_interval": "Intervalle de rafraîchissement (secondes)",
+          "room_entities": "Entités de pièces ou sous-zones",
+          "deterministic_entities": "Portes, fenêtres ou prises Zigbee",
+          "csi_sensors": "Capteurs Wi-Fi CSI"
+        }
+      }
+    },
+    "error": {
+      "invalid_poll_interval": "L'intervalle de rafraîchissement doit être compris entre 0.02 et 5.0 secondes."
+    }
+  }
 }
