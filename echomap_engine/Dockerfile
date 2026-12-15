@@ -3,10 +3,13 @@ FROM $BUILD_FROM
 
 WORKDIR /app
 
-# Bundle add-on entrypoint scripts from the echomap_engine/ build context
-COPY run.sh /app/run.sh
-COPY engine.py /app/engine.py
+RUN pip install --no-cache-dir numpy
 
-RUN chmod a+x /app/run.sh
+# Bundle add-on python modules, entrypoint, and synced HA integration
+COPY *.py /app/
+COPY run.sh /app/run.sh
+COPY bundled_integration/echomap /opt/echomap/custom_components/echomap
+
+RUN sed -i 's/\r$//' /app/run.sh && chmod a+x /app/run.sh
 
 CMD ["/app/run.sh"]

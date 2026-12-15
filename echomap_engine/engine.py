@@ -1,4 +1,4 @@
-"""EchoMap Engine Phase 1 entrypoint."""
+"""EchoMap Engine entrypoint (Phase 1 + Phase 2 map solver & walk-through)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,14 @@ import json
 import logging
 import signal
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
+
+try:
+    from .map_solver import RadioPropagationModel, build_spatial_map
+    from .walkthrough import WalkthroughSession
+except ImportError:
+    from map_solver import RadioPropagationModel, build_spatial_map
+    from walkthrough import WalkthroughSession
 
 OPTIONS_PATH = Path("/data/options.json")
 DEFAULT_OPTIONS: dict[str, Any] = {
@@ -39,6 +46,24 @@ def configure_logging(level_name: str) -> None:
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+
+
+def compute_map_snapshot(
+    ftm_distances: Mapping[tuple[str, str], float] | None = None,
+    lqi_matrix: Mapping[tuple[str, str], float] | None = None,
+    *,
+    model: RadioPropagationModel | None = None,
+    walkthrough: WalkthroughSession | None = None,
+) -> dict[str, Any]:
+    """Compute a 2D spatial map dictionary from FTM distances, LQI, and rooms."""
+    snapshot = build_spatial_map(
+        ftm_distances=ftm_distances,
+        lqi_matrix=lqi_matrix,
+        model=model,
+    ).to_dict()
+    if walkthrough is not None:
+        snapshot["rooms"] = walkthrough.to_room_dicts()
+    return snapshot
 
 
 async def run_engine() -> None:
