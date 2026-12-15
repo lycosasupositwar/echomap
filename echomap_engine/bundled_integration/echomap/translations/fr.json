@@ -26,6 +26,8 @@
         "description": "Ajustez la fréquence de rafraîchissement et associez les entités de pièces, capteurs Zigbee et capteurs CSI.",
         "data": {
           "poll_interval": "Intervalle de rafraîchissement (secondes)",
+          "auto_discover": "Découvrir automatiquement les pièces et capteurs HA",
+          "excluded_entities": "Entités exclues de l'auto-découverte",
           "room_entities": "Entités de pièces ou sous-zones",
           "deterministic_entities": "Portes, fenêtres ou prises Zigbee",
           "csi_sensors": "Capteurs Wi-Fi CSI"

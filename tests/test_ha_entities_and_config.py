@@ -28,9 +28,11 @@ from custom_components.echomap.config_flow import (
     EchoMapOptionsFlow,
 )
 from custom_components.echomap.const import (
+    CONF_AUTO_DISCOVER,
     CONF_CSI_SENSORS,
     CONF_DETERMINISTIC_ENTITIES,
     CONF_ENGINE_URL,
+    CONF_EXCLUDED_ENTITIES,
     CONF_POLL_INTERVAL,
     CONF_ROOM_ENTITIES,
     DATA_DETERMINISTIC_UNSUB,
@@ -251,6 +253,8 @@ def test_options_flow_init_validation_and_normalization() -> None:
         assert saved["type"] == "create_entry"
         assert saved["data"] == {
             CONF_POLL_INTERVAL: 0.2,
+            CONF_AUTO_DISCOVER: True,
+            CONF_EXCLUDED_ENTITIES: [],
             CONF_ROOM_ENTITIES: ["salon", "cuisine"],
             CONF_DETERMINISTIC_ENTITIES: [
                 "binary_sensor.door_1",
@@ -531,6 +535,8 @@ def test_hassfest_manifest_translations_and_bundle_parity() -> None:
     }
     assert set(strings["options"]["step"]["init"]["data"].keys()) == {
         CONF_POLL_INTERVAL,
+        CONF_AUTO_DISCOVER,
+        CONF_EXCLUDED_ENTITIES,
         CONF_ROOM_ENTITIES,
         CONF_DETERMINISTIC_ENTITIES,
         CONF_CSI_SENSORS,
