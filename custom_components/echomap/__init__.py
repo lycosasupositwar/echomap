@@ -169,6 +169,33 @@ def _discover_zigbee_backends(hass: Any) -> tuple[Any, Any]:
     return zha_gateway, mqtt_client
 
 
+def _has_ha_mqtt_or_z2m(hass: Any, zha_gateway: Any, mqtt_client: Any) -> bool:
+    """Return True if ZHA, an MQTT client, HA MQTT integration, or Z2M LQI entities exist."""
+    if zha_gateway is not None or mqtt_client is not None:
+        return True
+    data = getattr(hass, "data", None)
+    if isinstance(data, dict) and "mqtt" in data:
+        return True
+    cfg = getattr(hass, "config", None)
+    components = getattr(cfg, "components", None)
+    if components and "mqtt" in components:
+        return True
+    states = getattr(hass, "states", None)
+    async_all = getattr(states, "async_all", None)
+    if callable(async_all):
+        try:
+            for st in async_all() or ():
+                eid = str(getattr(st, "entity_id", "") or "").lower()
+                attrs = getattr(st, "attributes", None)
+                if eid.endswith("_linkquality") or (
+                    isinstance(attrs, dict) and "linkquality" in attrs
+                ):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def _build_deterministic_ingest_payload(
     entity_id: str | None,
     new_state: Any,
@@ -355,12 +382,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             unsubs.append(reg_unsub)
 
     zha_gateway, mqtt_client = _discover_zigbee_backends(hass)
-    if zha_gateway is not None or mqtt_client is not None:
+    if _has_ha_mqtt_or_z2m(hass, zha_gateway, mqtt_client):
+        z2m_base_topic = str(
+            entry_options.get(
+                "z2m_base_topic",
+                entry_data.get("z2m_base_topic", "zigbee2mqtt"),
+            )
+            or "zigbee2mqtt"
+        )
         collector = ZigbeeTopologyCollector(
+            hass=hass,
             zha_gateway=zha_gateway,
             mqtt_client=mqtt_client,
+            z2m_base_topic=z2m_base_topic,
             min_interval_seconds=DEFAULT_LQI_POLL_INTERVAL,
+            known_nodes_provider=lambda: hub.discovered_context.get("nodes", []),
+            on_snapshot=lambda snap: _schedule_nonblocking(
+                hass, hub.async_ingest_topology_snapshot(snap)
+            ),
         )
+        mqtt_unsub = await collector.async_start()
+        if callable(mqtt_unsub):
+            unsubs.append(mqtt_unsub)
         topo_unsub = hub.start_topology_polling(
             collector, interval_s=DEFAULT_LQI_POLL_INTERVAL
         )

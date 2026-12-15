@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import math
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -607,3 +607,423 @@ def build_spatial_map(
         nodes=node_entries,
         inferred_walls=walls,
     )
+
+
+def rect_polygon(
+    x: float,
+    y: float,
+    width_m: float,
+    height_m: float,
+) -> list[list[float]]:
+    """Build a closed 5-vertex rectangular polygon rounded to 3 decimal places."""
+    x0 = round(float(x), 3)
+    y0 = round(float(y), 3)
+    x1 = round(x0 + float(width_m), 3)
+    y1 = round(y0 + float(height_m), 3)
+    return [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]
+
+
+def _parse_polygon_points(polygon: Any) -> list[list[float]]:
+    if not isinstance(polygon, Sequence) or isinstance(polygon, (str, bytes)):
+        return []
+    pts: list[list[float]] = []
+    for pt in polygon:
+        if not isinstance(pt, Sequence) or isinstance(pt, (str, bytes)) or len(pt) < 2:
+            continue
+        try:
+            px = float(pt[0])
+            py = float(pt[1])
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(px) and math.isfinite(py):
+            pts.append([round(px, 3), round(py, 3)])
+    if len(pts) >= 3 and pts[0] != pts[-1]:
+        pts.append(list(pts[0]))
+    return pts
+
+
+def polygon_bbox(polygon: Any) -> tuple[float, float, float, float] | None:
+    """Return (min_x, min_y, width_m, height_m) for a polygon with >= 3 finite points."""
+    if not isinstance(polygon, Sequence) or isinstance(polygon, (str, bytes)):
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    for pt in polygon:
+        if not isinstance(pt, Sequence) or isinstance(pt, (str, bytes)) or len(pt) < 2:
+            continue
+        try:
+            px = float(pt[0])
+            py = float(pt[1])
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(px) and math.isfinite(py):
+            xs.append(px)
+            ys.append(py)
+    if len(xs) < 3:
+        return None
+    min_x = round(min(xs), 3)
+    min_y = round(min(ys), 3)
+    width_m = round(max(0.0, max(xs) - min_x), 3)
+    height_m = round(max(0.0, max(ys) - min_y), 3)
+    return (min_x, min_y, width_m, height_m)
+
+
+def _boxes_overlap(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    tol: float = 0.05,
+) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    if ax + aw <= bx + tol or bx + bw <= ax + tol:
+        return False
+    if ay + ah <= by + tol or by + bh <= ay + tol:
+        return False
+    return True
+
+
+def generate_initial_room_layouts(
+    rooms: Iterable[Mapping[str, Any]] | None,
+    *,
+    room_layouts: Mapping[str, Mapping[str, Any]] | None = None,
+    default_width_m: float = 4.0,
+    default_height_m: float = 3.5,
+    margin_m: float = 0.6,
+    gap_m: float = 0.4,
+) -> list[dict[str, Any]]:
+    """Ensure every room has valid geometry, prioritizing saved room_layouts over auto-grid."""
+    overrides = {
+        str(k).strip(): v
+        for k, v in (room_layouts or {}).items()
+        if str(k).strip() and isinstance(v, Mapping)
+    }
+
+    combined: list[dict[str, Any]] = []
+    seen_areas: set[str] = set()
+    for raw_room in rooms or ():
+        if not isinstance(raw_room, Mapping):
+            continue
+        area_id = str(raw_room.get("area_id") or "").strip()
+        if not area_id or area_id in seen_areas:
+            continue
+        seen_areas.add(area_id)
+        combined.append(dict(raw_room))
+
+    for area_id, ov in overrides.items():
+        if area_id in seen_areas:
+            continue
+        seen_areas.add(area_id)
+        entry: dict[str, Any] = {
+            "area_id": area_id,
+            "name": str(ov.get("name") or area_id).strip() or area_id,
+        }
+        if "floor_id" in ov:
+            raw_fid = ov.get("floor_id")
+            entry["floor_id"] = str(raw_fid).strip() if raw_fid else None
+        combined.append(entry)
+
+    existing_boxes_by_floor: dict[str, list[tuple[float, float, float, float]]] = {}
+    pending_indices_by_floor: dict[str, list[int]] = {}
+
+    for idx, room in enumerate(combined):
+        area_id = str(room.get("area_id") or "").strip()
+        ov = overrides.get(area_id)
+        if ov is not None:
+            if ov.get("name"):
+                room["name"] = str(ov["name"]).strip() or room.get("name") or area_id
+            if "floor_id" in ov:
+                raw_fid = ov.get("floor_id")
+                room["floor_id"] = str(raw_fid).strip() if raw_fid else None
+
+            ov_poly = _parse_polygon_points(ov.get("polygon"))
+            ov_bbox = polygon_bbox(ov_poly) if ov_poly else None
+            if ov_bbox is not None:
+                room["polygon"] = ov_poly
+                room["x"], room["y"], room["width_m"], room["height_m"] = ov_bbox
+            else:
+                try:
+                    ox = float(ov.get("x"))  # type: ignore[arg-type]
+                    oy = float(ov.get("y"))  # type: ignore[arg-type]
+                    ow = float(ov.get("width_m"))  # type: ignore[arg-type]
+                    oh = float(ov.get("height_m"))  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    ox = oy = ow = oh = math.nan
+                if (
+                    math.isfinite(ox)
+                    and math.isfinite(oy)
+                    and math.isfinite(ow)
+                    and math.isfinite(oh)
+                    and ow > 0.0
+                    and oh > 0.0
+                ):
+                    room["x"] = round(ox, 3)
+                    room["y"] = round(oy, 3)
+                    room["width_m"] = round(ow, 3)
+                    room["height_m"] = round(oh, 3)
+                    room["polygon"] = rect_polygon(ox, oy, ow, oh)
+
+        floor_key = str(room.get("floor_id") or "").strip() or "__default__"
+        bbox = polygon_bbox(room.get("polygon"))
+        if bbox is not None:
+            room.setdefault("x", bbox[0])
+            room.setdefault("y", bbox[1])
+            room.setdefault("width_m", bbox[2])
+            room.setdefault("height_m", bbox[3])
+            existing_boxes_by_floor.setdefault(floor_key, []).append(bbox)
+        else:
+            pending_indices_by_floor.setdefault(floor_key, []).append(idx)
+
+    for floor_key, pending_indices in pending_indices_by_floor.items():
+        existing_boxes = existing_boxes_by_floor.setdefault(floor_key, [])
+        cols = max(1, math.ceil(math.sqrt(max(1, len(existing_boxes) + len(pending_indices)))))
+        cell_idx = 0
+        w = round(float(default_width_m), 3)
+        h = round(float(default_height_m), 3)
+        for room_idx in pending_indices:
+            while True:
+                col = cell_idx % cols
+                row = cell_idx // cols
+                x = round(float(margin_m) + col * (w + float(gap_m)), 3)
+                y = round(float(margin_m) + row * (h + float(gap_m)), 3)
+                candidate = (x, y, w, h)
+                cell_idx += 1
+                if not any(_boxes_overlap(candidate, box) for box in existing_boxes):
+                    break
+            room = combined[room_idx]
+            room["x"] = x
+            room["y"] = y
+            room["width_m"] = w
+            room["height_m"] = h
+            room["polygon"] = rect_polygon(x, y, w, h)
+            existing_boxes.append(candidate)
+
+    return combined
+
+
+def compute_plan_bounds(
+    rooms: Iterable[Mapping[str, Any]] | None = None,
+    positions: Mapping[str, tuple[float, float]] | None = None,
+    *,
+    margin_m: float = 0.6,
+) -> dict[str, float]:
+    """Compute positive canvas bounds covering all room polygons and node positions."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for room in rooms or ():
+        if not isinstance(room, Mapping):
+            continue
+        poly = room.get("polygon")
+        if not isinstance(poly, Sequence) or isinstance(poly, (str, bytes)):
+            continue
+        for pt in poly:
+            if not isinstance(pt, Sequence) or isinstance(pt, (str, bytes)) or len(pt) < 2:
+                continue
+            try:
+                px = float(pt[0])
+                py = float(pt[1])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(px) and math.isfinite(py):
+                xs.append(px)
+                ys.append(py)
+
+    for pos in (positions or {}).values():
+        if isinstance(pos, Sequence) and len(pos) >= 2:
+            try:
+                px = float(pos[0])
+                py = float(pos[1])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(px) and math.isfinite(py):
+                xs.append(px)
+                ys.append(py)
+
+    if not xs or not ys:
+        return {"width_m": 0.0, "height_m": 0.0}
+
+    min_x = min(xs)
+    max_x = max(xs)
+    min_y = min(ys)
+    max_y = max(ys)
+
+    width_m = (
+        round(max_x + min(min_x, float(margin_m)), 3)
+        if min_x > 0.0
+        else round(max(0.0, max_x - min_x), 3)
+    )
+    height_m = (
+        round(max_y + min(min_y, float(margin_m)), 3)
+        if min_y > 0.0
+        else round(max(0.0, max_y - min_y), 3)
+    )
+    return {"width_m": width_m, "height_m": height_m}
+
+
+def place_nodes_with_rooms_and_overrides(
+    node_ids: Iterable[str],
+    *,
+    rooms: Iterable[Mapping[str, Any]] | None = None,
+    node_areas: Mapping[str, str | None] | None = None,
+    resolved_node_floors: Mapping[str, str | None] | None = None,
+    saved_node_positions: Mapping[str, Any] | None = None,
+    radio_positions: Mapping[str, tuple[float, float]] | None = None,
+    radio_linked_nodes: set[str] | None = None,
+    bounds: Mapping[str, float] | None = None,
+) -> dict[str, tuple[float, float]]:
+    """Place nodes honoring user overrides, assigned room polygons, radio alignment, and anti-stacking."""
+    ordered_ids = sorted({str(nid).strip() for nid in node_ids if str(nid).strip()})
+    if not ordered_ids:
+        return {}
+
+    placed: dict[str, tuple[float, float]] = {}
+
+    # Normalize saved user node_positions overrides (highest priority).
+    saved_clean: dict[str, tuple[float, float]] = {}
+    for raw_nid, raw_pos in (saved_node_positions or {}).items():
+        nid = str(raw_nid or "").strip()
+        if not nid:
+            continue
+        x_val = y_val = math.nan
+        if isinstance(raw_pos, Mapping):
+            try:
+                x_val = float(raw_pos["x"])
+                y_val = float(raw_pos["y"])
+            except (KeyError, TypeError, ValueError):
+                continue
+        elif isinstance(raw_pos, Sequence) and not isinstance(raw_pos, (str, bytes)) and len(raw_pos) >= 2:
+            try:
+                x_val = float(raw_pos[0])
+                y_val = float(raw_pos[1])
+            except (TypeError, ValueError):
+                continue
+        if math.isfinite(x_val) and math.isfinite(y_val):
+            saved_clean[nid] = (round(x_val, 3), round(y_val, 3))
+
+    rooms_by_area: dict[str, tuple[float, float, float, float]] = {}
+    rooms_by_floor: dict[str, list[tuple[float, float, float, float]]] = {}
+    all_bboxes: list[tuple[float, float, float, float]] = []
+    for room in rooms or ():
+        if not isinstance(room, Mapping):
+            continue
+        area_id = str(room.get("area_id") or "").strip()
+        bbox = polygon_bbox(room.get("polygon"))
+        if bbox is None:
+            continue
+        if area_id:
+            rooms_by_area[area_id] = bbox
+        floor_key = str(room.get("floor_id") or "").strip() or "__default__"
+        rooms_by_floor.setdefault(floor_key, []).append(bbox)
+        all_bboxes.append(bbox)
+
+    # Step A: User overrides.
+    for nid in ordered_ids:
+        if nid in saved_clean:
+            placed[nid] = saved_clean[nid]
+
+    # Step B: Room-attached nodes without saved override.
+    area_groups: dict[str, list[str]] = {}
+    area_map = node_areas or {}
+    for nid in ordered_ids:
+        if nid in placed:
+            continue
+        area_id = str(area_map.get(nid) or "").strip()
+        if area_id and area_id in rooms_by_area:
+            area_groups.setdefault(area_id, []).append(nid)
+
+    for area_id, group_nids in area_groups.items():
+        min_x, min_y, raw_w, raw_h = rooms_by_area[area_id]
+        w = max(0.4, raw_w)
+        h = max(0.4, raw_h)
+        k = len(group_nids)
+        cols = math.ceil(math.sqrt(k))
+        rows = math.ceil(k / cols)
+        for idx, nid in enumerate(group_nids):
+            col = idx % cols
+            row = idx // cols
+            px = round(min_x + w * (0.25 + 0.5 * (col + 0.5) / cols), 3)
+            py = round(min_y + h * (0.25 + 0.5 * (row + 0.5) / rows), 3)
+            placed[nid] = (px, py)
+
+    # Step C: Radio-linked unanchored nodes.
+    linked_set = radio_linked_nodes or set()
+    radio_map = radio_positions or {}
+    remaining_radio = [
+        nid for nid in ordered_ids if nid not in placed and nid in linked_set and nid in radio_map
+    ]
+    if remaining_radio:
+        aligned_radio: dict[str, tuple[float, float]] = dict(radio_map)
+        common_anchors = [nid for nid in placed if nid in radio_map]
+        if len(common_anchors) >= 2:
+            aligned_radio = align_positions_procrustes(radio_map, placed)
+        elif rooms_by_area:
+            plan_bounds = compute_plan_bounds(rooms)
+            cx = max(2.0, plan_bounds["width_m"] / 2.0)
+            cy = max(1.8, plan_bounds["height_m"] / 2.0)
+            r_xs = [radio_map[nid][0] for nid in radio_map]
+            r_ys = [radio_map[nid][1] for nid in radio_map]
+            rcx = sum(r_xs) / len(r_xs)
+            rcy = sum(r_ys) / len(r_ys)
+            aligned_radio = {
+                nid: (
+                    round(max(0.4, pos[0] - rcx + cx), 3),
+                    round(max(0.4, pos[1] - rcy + cy), 3),
+                )
+                for nid, pos in radio_map.items()
+            }
+
+        candidate_pts = [aligned_radio[nid] for nid in remaining_radio if nid in aligned_radio]
+        all_zero_collapse = len(candidate_pts) > 1 and all(
+            abs(pt[0]) < 1e-6 and abs(pt[1]) < 1e-6 for pt in candidate_pts
+        )
+        if not all_zero_collapse:
+            for nid in remaining_radio:
+                if nid in aligned_radio:
+                    px, py = aligned_radio[nid]
+                    placed[nid] = (round(px, 3), round(py, 3))
+
+    # Step D: Remaining unanchored nodes without radio links -> anti-stacking distribution.
+    floor_map = resolved_node_floors or {}
+    unplaced_by_floor: dict[str, list[str]] = {}
+    for nid in ordered_ids:
+        if nid not in placed:
+            fkey = str(floor_map.get(nid) or "").strip() or "__unassigned__"
+            unplaced_by_floor.setdefault(fkey, []).append(nid)
+
+    overall_bounds = (
+        dict(bounds)
+        if isinstance(bounds, Mapping)
+        and float(bounds.get("width_m", 0.0) or 0.0) > 0.0
+        and float(bounds.get("height_m", 0.0) or 0.0) > 0.0
+        else compute_plan_bounds(rooms)
+    )
+
+    for floor_key, group_nids in unplaced_by_floor.items():
+        floor_boxes = rooms_by_floor.get(floor_key) or all_bboxes
+        if floor_boxes:
+            f_min_x = min(b[0] for b in floor_boxes)
+            f_min_y = min(b[1] for b in floor_boxes)
+            f_max_x = max(b[0] + b[2] for b in floor_boxes)
+            f_max_y = max(b[1] + b[3] for b in floor_boxes)
+            fw = max(4.0, f_max_x - f_min_x)
+            fh = max(3.5, f_max_y - f_min_y)
+            cx = max(2.0, (f_min_x + f_max_x) / 2.0)
+            cy = max(1.8, (f_min_y + f_max_y) / 2.0)
+        else:
+            fw = max(4.0, float(overall_bounds.get("width_m", 0.0) or 8.0))
+            fh = max(3.5, float(overall_bounds.get("height_m", 0.0) or 6.0))
+            cx = max(2.0, fw / 2.0)
+            cy = max(1.8, fh / 2.0)
+
+        k = len(group_nids)
+        if k == 1:
+            placed[group_nids[0]] = (round(cx, 3), round(cy, 3))
+        else:
+            rx = max(1.0, min(fw * 0.28, 2.6))
+            ry = max(0.85, min(fh * 0.28, 2.1))
+            for idx, nid in enumerate(group_nids):
+                angle = 2.0 * math.pi * idx / k
+                px = round(max(0.4, cx + rx * math.cos(angle)), 3)
+                py = round(max(0.4, cy + ry * math.sin(angle)), 3)
+                placed[nid] = (px, py)
+
+    return {nid: placed[nid] for nid in ordered_ids}

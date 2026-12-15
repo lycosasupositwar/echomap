@@ -183,8 +183,9 @@ def test_lovelace_card_websocket_commands_match_backend() -> None:
     assert save_block_match is not None
     save_block = save_block_match.group(0)
     for payload_key in (
+        "room_layouts",
+        "node_positions",
         "inferred_walls",
-        "nodes",
         "node_floor_overrides",
         "stairs",
         "floors",
@@ -280,6 +281,30 @@ def test_lovelace_card_sensor_detection_links_and_labels() -> None:
         "Array.isArray(target.detected_by)",
     ):
         assert feature in js_src
+
+
+def test_lovelace_card_room_editing_and_free_node_drag() -> None:
+    js_src = _CARD_PATH.read_text(encoding="utf-8")
+    _assert_balanced_js_delimiters(js_src)
+
+    for editor_feature in (
+        "_draftRooms",
+        "_selectedRoomId",
+        "_computePolygonBBox(",
+        "_normalizeDraftRoom(",
+        "_computeDraftBounds(",
+        "_setRoomFloor(",
+        "room-move",
+        "room-resize",
+        "room-resize-handle",
+        "room-poly",
+        "Pièce sélectionnée",
+        "room_layouts",
+        "node_positions",
+        "getScreenCTM",
+        'kind === "node"',
+    ):
+        assert editor_feature in js_src
 
 
 def test_lovelace_card_bundled_integration_parity() -> None:

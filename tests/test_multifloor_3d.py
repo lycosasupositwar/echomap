@@ -20,6 +20,12 @@ from custom_components.echomap.discovery import (
 )
 from custom_components.echomap.hub import EchoMapHub
 from custom_components.echomap.websocket_api import ws_save_layout
+from custom_components.echomap.zigbee_topology import (
+    ZigbeeTopologyCollector,
+    collect_z2m_linkquality_fallback,
+    parse_z2m_networkmap,
+    resolve_lqi_matrix_by_device_name,
+)
 from echomap_engine.engine import (
     DemoScenarioSimulator,
     LiveIngestionPipeline,
@@ -27,6 +33,10 @@ from echomap_engine.engine import (
 )
 from echomap_engine.map_solver import (
     RadioPropagationModel,
+    compute_plan_bounds,
+    generate_initial_room_layouts,
+    place_nodes_with_rooms_and_overrides,
+    polygon_bbox,
     project_horizontal_distance,
     solve_node_positions,
 )
@@ -766,3 +776,332 @@ def test_particle_tracker_stair_and_door_controlled_floor_transitions() -> None:
     assert targets[0]["floor_id"] == "cave"
     assert targets[0]["z"] == pytest.approx(-2.7)
     assert targets[0]["area_id"] == "atelier_cave"
+
+
+def test_auto_room_generation_anti_stacking_and_dynamic_fusion() -> None:
+    rooms = [
+        {"area_id": "salon", "name": "Salon", "floor_id": "rdc"},
+        {"area_id": "cuisine", "name": "Cuisine", "floor_id": "rdc"},
+        {"area_id": "chambre", "name": "Chambre", "floor_id": "etage_1"},
+    ]
+    generated = generate_initial_room_layouts(rooms)
+    by_area = {r["area_id"]: r for r in generated}
+    bounds = compute_plan_bounds(generated)
+    assert bounds["width_m"] >= 8.0
+    assert bounds["height_m"] >= 3.5
+
+    for area_id, room in by_area.items():
+        poly = room["polygon"]
+        assert len(poly) == 5
+        assert poly[0] == poly[-1]
+        bbox = polygon_bbox(poly)
+        assert bbox is not None
+        assert bbox[0] > 0.0 and bbox[1] > 0.0
+        assert bbox[0] + bbox[2] <= bounds["width_m"]
+        assert bbox[1] + bbox[3] <= bounds["height_m"]
+
+    # RDC rooms on the same floor must not overlap each other.
+    s_box = polygon_bbox(by_area["salon"]["polygon"])
+    c_box = polygon_bbox(by_area["cuisine"]["polygon"])
+    assert s_box is not None and c_box is not None
+    assert (
+        s_box[0] + s_box[2] <= c_box[0]
+        or c_box[0] + c_box[2] <= s_box[0]
+        or s_box[1] + s_box[3] <= c_box[1]
+        or c_box[1] + c_box[3] <= s_box[1]
+    )
+
+    # Anti-stacking: nodes inside same room get offset, unanchored nodes never stack at (0, 0).
+    placed = place_nodes_with_rooms_and_overrides(
+        ["prise_s1", "prise_s2", "prise_orphan_1", "prise_orphan_2", "prise_orphan_3"],
+        rooms=generated,
+        node_areas={"prise_s1": "salon", "prise_s2": "salon"},
+        resolved_node_floors={
+            "prise_s1": "rdc",
+            "prise_s2": "rdc",
+            "prise_orphan_1": None,
+            "prise_orphan_2": None,
+            "prise_orphan_3": None,
+        },
+    )
+    assert placed["prise_s1"] != placed["prise_s2"]
+    for nid in ("prise_s1", "prise_s2"):
+        px, py = placed[nid]
+        assert s_box[0] < px < s_box[0] + s_box[2]
+        assert s_box[1] < py < s_box[1] + s_box[3]
+
+    orphan_coords = [placed["prise_orphan_1"], placed["prise_orphan_2"], placed["prise_orphan_3"]]
+    assert len(set(orphan_coords)) == 3
+    for ox, oy in orphan_coords:
+        assert (ox, oy) != (0.0, 0.0)
+        assert ox > 0.0 and oy > 0.0
+
+    # Dynamic fusion in LiveIngestionPipeline preserves room_layouts/node_positions while updating walls & occupancy.
+    pipeline = LiveIngestionPipeline(particle_count=120, seed=7)
+    pipeline.set_layout_overrides(
+        {
+            "room_layouts": {
+                "salon": {
+                    "name": "Salon",
+                    "floor_id": "rdc",
+                    "x": 1.0,
+                    "y": 1.0,
+                    "width_m": 4.5,
+                    "height_m": 4.0,
+                    "polygon": [[1.0, 1.0], [5.5, 1.0], [5.5, 5.0], [1.0, 5.0], [1.0, 1.0]],
+                }
+            },
+            "node_positions": {"Prise_Buanderie": {"x": 2.0, "y": 2.5}},
+        }
+    )
+    snap = pipeline.ingest(
+        {
+            "floors": [
+                {"floor_id": "rdc", "name": "RDC", "level": 0, "elevation_m": 0.0},
+                {"floor_id": "etage_1", "name": "1er étage", "level": 1, "elevation_m": 2.7},
+            ],
+            "rooms": rooms,
+            "nodes": [
+                {"id": "Prise_Buanderie", "area_id": "cuisine", "floor_id": "rdc"},
+                {"id": "Prise_télé", "area_id": "salon", "floor_id": "rdc"},
+                {"id": "Prise_Orpheline", "area_id": None, "floor_id": None},
+            ],
+            "lqi_matrix": {"Prise_Buanderie|Prise_télé": 30},
+            "csi_samples": {"sensor.esp_salon_csi": 0.45},
+            "plug_states": [{"entity_id": "sensor.prise_tele_power", "area_id": "salon", "power_w": 85.0}],
+            "timestamp": 200.0,
+        }
+    )
+    snap_rooms = {r["area_id"]: r for r in snap["rooms"]}
+    assert snap_rooms["salon"]["width_m"] == pytest.approx(4.5)
+    assert snap_rooms["cuisine"]["polygon"][0][0] > 0.0
+    snap_nodes = {n["id"]: n for n in snap["nodes"]}
+    assert (snap_nodes["Prise_Buanderie"]["x"], snap_nodes["Prise_Buanderie"]["y"]) == pytest.approx(
+        (2.0, 2.5)
+    )
+    assert (snap_nodes["Prise_Orpheline"]["x"], snap_nodes["Prise_Orpheline"]["y"]) != (0.0, 0.0)
+    assert len(snap["inferred_walls"]) >= 1
+    assert any(t.get("area_id") == "salon" for t in snap["targets"])
+
+
+def test_room_layouts_and_node_positions_persistence(tmp_path: Path) -> None:
+    async def _run() -> None:
+        engine_layout_path = tmp_path / "layout_overrides.json"
+        ha_layout_path = tmp_path / "ha_layout.json"
+
+        pipeline = LiveIngestionPipeline(particle_count=100, seed=11)
+        server_box: dict[str, EchoMapEngineServer] = {}
+
+        def _on_ingest(payload: dict[str, Any]) -> dict[str, Any]:
+            snap = pipeline.ingest(payload)
+            server_box["srv"].update_snapshot(snap)
+            return {"status": "ingested"}
+
+        def _on_layout_saved(saved: dict[str, Any]) -> None:
+            snap = pipeline.set_layout_overrides(saved)
+            server_box["srv"].update_snapshot(snap)
+
+        server = EchoMapEngineServer(
+            host="127.0.0.1",
+            port=0,
+            layout_path=engine_layout_path,
+            on_layout_saved=_on_layout_saved,
+            on_ingest=_on_ingest,
+        )
+        server_box["srv"] = server
+        await server.start()
+        base_url = f"http://127.0.0.1:{server.bound_port}"
+
+        try:
+            await asyncio.to_thread(
+                _http_json,
+                f"{base_url}/ingest",
+                method="POST",
+                payload={
+                    "floors": [{"floor_id": "rdc", "name": "RDC", "level": 0, "elevation_m": 0.0}],
+                    "rooms": [{"area_id": "salon", "name": "Salon", "floor_id": "rdc"}],
+                    "nodes": [{"id": "Prise_télé", "area_id": "salon", "floor_id": "rdc"}],
+                    "timestamp": 100.0,
+                },
+            )
+
+            hass = types.SimpleNamespace(
+                data={},
+                config=types.SimpleNamespace(path=lambda *parts: ""),
+            )
+            hub = EchoMapHub(
+                hass,
+                engine_url=base_url,
+                layout_storage_path=ha_layout_path,
+            )
+            hass.data[DOMAIN] = {DATA_HUB: hub}
+            admin_conn = _FakeConnection(is_admin=True)
+
+            room_layouts = {
+                "salon": {
+                    "name": "Salon",
+                    "floor_id": "rdc",
+                    "x": 2.0,
+                    "y": 1.5,
+                    "width_m": 5.5,
+                    "height_m": 4.2,
+                    "polygon": [[2.0, 1.5], [7.5, 1.5], [7.5, 5.7], [2.0, 5.7], [2.0, 1.5]],
+                }
+            }
+            node_positions = {"Prise_télé": {"x": 3.4, "y": 2.8}}
+
+            await ws_save_layout(
+                hass,
+                admin_conn,
+                {
+                    "id": 2,
+                    "type": "echomap/save_layout",
+                    "room_layouts": room_layouts,
+                    "node_positions": node_positions,
+                },
+            )
+            assert admin_conn.messages[0][1]["result"]["saved"] is True
+
+            persisted = json.loads(engine_layout_path.read_text(encoding="utf-8"))
+            assert persisted["room_layouts"]["salon"]["width_m"] == pytest.approx(5.5)
+            assert persisted["node_positions"]["Prise_télé"] == {"x": 3.4, "y": 2.8}
+
+            _, snap_after = await asyncio.to_thread(_http_json, f"{base_url}/snapshot")
+            assert snap_after["rooms"][0]["width_m"] == pytest.approx(5.5)
+            assert snap_after["nodes"][0]["x"] == pytest.approx(3.4)
+            assert snap_after["nodes"][0]["y"] == pytest.approx(2.8)
+
+            # Incremental POST /layout merges into existing room_layouts/node_positions.
+            _, post_resp = await asyncio.to_thread(
+                _http_json,
+                f"{base_url}/layout",
+                method="POST",
+                payload={"node_positions": {"Prise_Buanderie": {"x": 6.2, "y": 3.1}}},
+            )
+            assert "Prise_télé" in post_resp["layout"]["node_positions"]
+            assert "Prise_Buanderie" in post_resp["layout"]["node_positions"]
+            await hub.async_stop()
+        finally:
+            await server.stop()
+
+        reloaded = EchoMapEngineServer(
+            host="127.0.0.1",
+            port=0,
+            layout_path=engine_layout_path,
+        )
+        assert "salon" in reloaded.layout_overrides["room_layouts"]
+        assert reloaded.layout_overrides["node_positions"]["Prise_télé"] == {"x": 3.4, "y": 2.8}
+
+    asyncio.run(_run())
+
+
+def test_z2m_mqtt_networkmap_name_resolution_and_lqi_fallback(tmp_path: Path) -> None:
+    async def _run() -> None:
+        raw_networkmap = {
+            "data": {
+                "type": "raw",
+                "value": {
+                    "nodes": [
+                        {
+                            "ieeeAddr": "0x00158d000001",
+                            "friendlyName": "Prise_Buanderie",
+                            "type": "Router",
+                            "powerSource": "Mains",
+                        },
+                        {
+                            "ieeeAddr": "0x00158d000002",
+                            "friendlyName": "prise_tele",
+                            "type": "Router",
+                            "powerSource": "Mains",
+                        },
+                    ],
+                    "links": [
+                        {
+                            "source": {"ieeeAddr": "0x00158d000001"},
+                            "target": {"ieeeAddr": "0x00158d000002"},
+                            "lqi": 148,
+                        }
+                    ],
+                },
+            }
+        }
+        topo_snap = parse_z2m_networkmap(json.dumps(raw_networkmap))
+        known_nodes = [
+            {"id": "Prise_Buanderie", "name": "Prise_Buanderie", "entity_id": "sensor.prise_buanderie_power"},
+            {"id": "Prise_télé", "name": "Prise_télé", "ieee": "0x00158d000002", "entity_id": "sensor.prise_tele_power"},
+        ]
+        resolved = resolve_lqi_matrix_by_device_name(topo_snap, known_nodes=known_nodes)
+        assert resolved == {("Prise_Buanderie", "Prise_télé"): pytest.approx(148.0)}
+
+        # Non-blocking HA MQTT networkmap collection + hub POST /ingest.
+        mqtt_subs: dict[str, Any] = {}
+        mqtt_pubs: list[tuple[str, str]] = []
+
+        async def _async_subscribe(topic: str, cb: Any) -> Any:
+            mqtt_subs[topic] = cb
+            return lambda: mqtt_subs.pop(topic, None)
+
+        async def _async_publish_service(domain: str, service: str, data: dict[str, Any]) -> None:
+            mqtt_pubs.append((data["topic"], data["payload"]))
+
+        states = _FakeStatesManager(
+            [
+                _FakeState("sensor.prise_buanderie_power", "12.0", {"linkquality": 180}),
+                _FakeState("sensor.prise_tele_power", "60.0", {"linkquality": 120}),
+            ]
+        )
+        hass = types.SimpleNamespace(
+            data={"mqtt": {"async_subscribe": _async_subscribe}},
+            states=states,
+            services=types.SimpleNamespace(async_call=_async_publish_service),
+            config=types.SimpleNamespace(path=lambda *parts: ""),
+        )
+
+        pushed: list[dict[str, Any]] = []
+        server = EchoMapEngineServer(
+            host="127.0.0.1",
+            port=0,
+            layout_path=tmp_path / "layout.json",
+            on_ingest=lambda payload: pushed.append(dict(payload)) or {"status": "ingested"},
+        )
+        await server.start()
+        try:
+            hub = EchoMapHub(
+                hass,
+                engine_url=f"http://127.0.0.1:{server.bound_port}",
+                layout_storage_path=tmp_path / "ha_layout.json",
+            )
+            hub._discovered_context = {"nodes": known_nodes, "rooms": [], "floors": []}
+
+            collector = ZigbeeTopologyCollector(
+                hass=hass,
+                z2m_base_topic="z2m_home",
+                known_nodes_provider=lambda: hub.discovered_context.get("nodes", []),
+            )
+            await collector.async_start()
+            assert "z2m_home/bridge/response/networkmap" in mqtt_subs
+
+            # Before MQTT response arrives, fallback uses linkquality entity attributes.
+            await hub.async_push_topology(collector, force=True)
+            assert mqtt_pubs == [
+                ("z2m_home/bridge/request/networkmap", '{"type": "raw", "routes": false}')
+            ]
+            assert any("lqi_matrix" in p for p in pushed)
+            assert "Prise_Buanderie|Prise_télé" in pushed[-1]["lqi_matrix"]
+
+            # When networkmap response arrives asynchronously, collector parses and serves it.
+            mqtt_subs["z2m_home/bridge/response/networkmap"](
+                types.SimpleNamespace(payload=json.dumps(raw_networkmap))
+            )
+            await hub.async_push_topology(collector, force=True)
+            assert pushed[-1]["lqi_matrix"] == {"Prise_Buanderie|Prise_télé": 148.0}
+
+            # Direct fallback check with _linkquality sensor entities.
+            fb = collect_z2m_linkquality_fallback(hass, known_nodes=known_nodes)
+            assert len(fb.links) == 1
+            collector.stop()
+            await hub.async_stop()
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())

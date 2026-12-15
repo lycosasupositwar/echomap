@@ -210,6 +210,17 @@ const CARD_STYLES = `
     fill: color-mix(in srgb, var(--echomap-accent) 16%, transparent);
     stroke: var(--echomap-accent);
   }
+  .room-poly.editable {
+    cursor: grab;
+  }
+  .room-poly.editable:active {
+    cursor: grabbing;
+  }
+  .room-poly.selected {
+    stroke: var(--echomap-accent);
+    stroke-width: 0.08;
+    stroke-dasharray: 0.16 0.08;
+  }
   .room-label {
     fill: var(--secondary-text-color, #6b7280);
     font-size: 0.32px;
@@ -357,6 +368,12 @@ const CARD_STYLES = `
   }
   .edit-handle.stair-handle {
     fill: var(--echomap-warn);
+  }
+  .edit-handle.room-resize-handle {
+    fill: #fff;
+    stroke: var(--echomap-accent);
+    stroke-width: 0.05;
+    cursor: nwse-resize;
   }
   .edit-handle.selected {
     stroke: var(--echomap-warn);
@@ -591,10 +608,12 @@ class EchoMapCard extends HTMLElement {
     this._noticeError = false;
     this._draftWalls = [];
     this._draftNodes = [];
+    this._draftRooms = [];
     this._draftFloors = [];
     this._draftStairs = [];
     this._draftNodeFloorOverrides = {};
     this._selectedNodeId = null;
+    this._selectedRoomId = null;
     this._selectedStairIndex = null;
     this._dragState = null;
 
@@ -974,20 +993,141 @@ class EchoMapCard extends HTMLElement {
       .map((n) => String(n.id));
   }
 
+  _computePolygonBBox(poly) {
+    if (!Array.isArray(poly) || poly.length < 3) {
+      return null;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const pt of poly) {
+      if (!Array.isArray(pt) || pt.length < 2) {
+        continue;
+      }
+      const px = Number(pt[0]);
+      const py = Number(pt[1]);
+      if (!Number.isFinite(px) || !Number.isFinite(py)) {
+        continue;
+      }
+      if (px < minX) minX = px;
+      if (py < minY) minY = py;
+      if (px > maxX) maxX = px;
+      if (py > maxY) maxY = py;
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+      return null;
+    }
+    return {
+      x: Math.round(minX * 1000) / 1000,
+      y: Math.round(minY * 1000) / 1000,
+      width_m: Math.round(Math.max(0.1, maxX - minX) * 1000) / 1000,
+      height_m: Math.round(Math.max(0.1, maxY - minY) * 1000) / 1000,
+    };
+  }
+
+  _normalizeDraftRoom(rawRoom) {
+    const room = _cloneMap(rawRoom);
+    let poly = Array.isArray(room.polygon) ? _cloneList(room.polygon) : [];
+    if (poly.length < 3) {
+      const rx = Number(room.x) || 0.6;
+      const ry = Number(room.y) || 0.6;
+      const rw = Math.max(0.5, Number(room.width_m) || 4.0);
+      const rh = Math.max(0.5, Number(room.height_m) || 3.5);
+      poly = [
+        [rx, ry],
+        [rx + rw, ry],
+        [rx + rw, ry + rh],
+        [rx, ry + rh],
+        [rx, ry],
+      ];
+    }
+    const bbox = this._computePolygonBBox(poly) || {
+      x: 0.6,
+      y: 0.6,
+      width_m: 4.0,
+      height_m: 3.5,
+    };
+    room.polygon = poly;
+    room.x = bbox.x;
+    room.y = bbox.y;
+    room.width_m = bbox.width_m;
+    room.height_m = bbox.height_m;
+    return room;
+  }
+
+  _computeDraftBounds() {
+    const base = (this._snapshot && this._snapshot.bounds) || {};
+    let maxW = Number(base.width_m) || 0;
+    let maxH = Number(base.height_m) || 0;
+    for (const room of this._draftRooms) {
+      const bbox = this._computePolygonBBox(room && room.polygon);
+      if (bbox) {
+        maxW = Math.max(maxW, bbox.x + bbox.width_m + 0.6);
+        maxH = Math.max(maxH, bbox.y + bbox.height_m + 0.6);
+      }
+    }
+    for (const node of this._draftNodes) {
+      if (node && node.x !== undefined && node.y !== undefined) {
+        maxW = Math.max(maxW, (Number(node.x) || 0) + 0.6);
+        maxH = Math.max(maxH, (Number(node.y) || 0) + 0.6);
+      }
+    }
+    return {
+      width_m: Math.round(Math.max(1, maxW || 11.5) * 1000) / 1000,
+      height_m: Math.round(Math.max(1, maxH || 8.2) * 1000) / 1000,
+    };
+  }
+
+  _setRoomFloor(areaId, floorId) {
+    if (!this._editMode || !areaId) {
+      return;
+    }
+    const cleanFloor = floorId ? String(floorId).trim() : null;
+    const floors = this._getSortedFloors(this._draftFloors);
+    const floorObj = cleanFloor
+      ? floors.find((f) => f.floor_id === cleanFloor) || null
+      : null;
+    const elev = floorObj ? floorObj.elevation_m : 0.0;
+    const room = this._draftRooms.find(
+      (r) => r && String(r.area_id) === String(areaId)
+    );
+    if (!room) {
+      return;
+    }
+    room.floor_id = cleanFloor;
+    room.z = elev;
+    this._render();
+  }
+
   _enterEditMode() {
     const snap = this._snapshot || {};
     this._draftWalls = _cloneList(snap.inferred_walls);
     this._draftNodes = _cloneList(snap.nodes);
+    const rawRooms = _cloneList(snap.rooms);
+    const seenAreaIds = new Set(
+      rawRooms.map((r) => (r && r.area_id ? String(r.area_id) : "")).filter(Boolean)
+    );
+    if (snap.room_layouts && typeof snap.room_layouts === "object") {
+      for (const [aid, layout] of Object.entries(snap.room_layouts)) {
+        if (aid && !seenAreaIds.has(aid) && layout && typeof layout === "object") {
+          rawRooms.push({ area_id: aid, ..._cloneMap(layout) });
+          seenAreaIds.add(aid);
+        }
+      }
+    }
+    this._draftRooms = rawRooms.map((r) => this._normalizeDraftRoom(r));
     this._draftFloors = _cloneList(snap.floors);
     this._draftStairs = _cloneList(snap.stairs);
     this._draftNodeFloorOverrides = _cloneMap(snap.node_floor_overrides);
     this._selectedNodeId = null;
+    this._selectedRoomId = null;
     this._selectedStairIndex = null;
     this._viewMode = "2d";
     this._editMode = true;
     this._syncSelectedFloor();
     this._notice =
-      "Glissez les murs, capteurs et escaliers, ou réaffectez les étages ci-dessous.";
+      "Glissez les pièces, poignées de taille, prises, murs et escaliers, ou réaffectez les étages ci-dessous.";
     this._noticeError = false;
     this._render();
   }
@@ -997,10 +1137,12 @@ class EchoMapCard extends HTMLElement {
     this._dragState = null;
     this._draftWalls = [];
     this._draftNodes = [];
+    this._draftRooms = [];
     this._draftFloors = [];
     this._draftStairs = [];
     this._draftNodeFloorOverrides = {};
     this._selectedNodeId = null;
+    this._selectedRoomId = null;
     this._selectedStairIndex = null;
     this._notice = "";
     this._noticeError = false;
@@ -1019,21 +1161,58 @@ class EchoMapCard extends HTMLElement {
     this._saving = true;
     this._renderHeader();
     try {
+      const roomLayouts = {};
+      for (const room of this._draftRooms) {
+        const aid = room && room.area_id ? String(room.area_id).trim() : "";
+        if (!aid) {
+          continue;
+        }
+        const norm = this._normalizeDraftRoom(room);
+        roomLayouts[aid] = {
+          name: String(norm.name || aid),
+          floor_id: norm.floor_id ? String(norm.floor_id) : null,
+          polygon: _cloneList(norm.polygon),
+          x: norm.x,
+          y: norm.y,
+          width_m: norm.width_m,
+          height_m: norm.height_m,
+        };
+      }
+
+      const nodePositions = {};
+      for (const node of this._draftNodes) {
+        const nid = node && node.id ? String(node.id).trim() : "";
+        if (!nid || node.x === undefined || node.y === undefined) {
+          continue;
+        }
+        const nx = Number(node.x);
+        const ny = Number(node.y);
+        if (Number.isFinite(nx) && Number.isFinite(ny)) {
+          nodePositions[nid] = {
+            x: Math.round(nx * 1000) / 1000,
+            y: Math.round(ny * 1000) / 1000,
+          };
+        }
+      }
+
       const payload = {
         type: WS_SAVE_LAYOUT_TYPE,
-        inferred_walls: _cloneList(this._draftWalls),
-        nodes: _cloneList(this._draftNodes),
+        room_layouts: roomLayouts,
+        node_positions: nodePositions,
         node_floor_overrides: _cloneMap(this._draftNodeFloorOverrides),
+        inferred_walls: _cloneList(this._draftWalls),
         stairs: _cloneList(this._draftStairs),
         floors: _cloneList(this._draftFloors),
       };
       await this._hass.callWS(payload);
 
       if (this._snapshot) {
+        const nextRooms = _cloneList(this._draftRooms);
         const nextNodes = _cloneList(this._draftNodes);
         const nextFloors = _cloneList(this._draftFloors);
         const nextStairs = _cloneList(this._draftStairs);
         const nextOverrides = _cloneMap(this._draftNodeFloorOverrides);
+        const nextBounds = this._computeDraftBounds();
         const nextUnassigned = nextFloors.length
           ? nextNodes
               .filter((n) => n && n.id && !n.floor_id)
@@ -1042,6 +1221,10 @@ class EchoMapCard extends HTMLElement {
           : [];
         this._snapshot = {
           ...this._snapshot,
+          bounds: nextBounds,
+          rooms: nextRooms,
+          room_layouts: roomLayouts,
+          node_positions: nodePositions,
           inferred_walls: _cloneList(this._draftWalls),
           nodes: nextNodes,
           node_floor_overrides: nextOverrides,
@@ -1052,7 +1235,9 @@ class EchoMapCard extends HTMLElement {
       }
       this._editMode = false;
       this._dragState = null;
+      this._draftRooms = [];
       this._selectedNodeId = null;
+      this._selectedRoomId = null;
       this._selectedStairIndex = null;
       this._notice = "Plan enregistré.";
       this._noticeError = false;
@@ -1185,9 +1370,15 @@ class EchoMapCard extends HTMLElement {
       return null;
     }
 
-    const bounds = (this._snapshot && this._snapshot.bounds) || {};
-    const maxW = Math.max(1, Number(bounds.width_m) || 12);
-    const maxH = Math.max(1, Number(bounds.height_m) || 8);
+    const bounds = this._editMode
+      ? this._computeDraftBounds()
+      : (this._snapshot && this._snapshot.bounds) || {};
+    const maxW = this._editMode
+      ? Math.max(Number(bounds.width_m) || 12, 40)
+      : Math.max(1, Number(bounds.width_m) || 12);
+    const maxH = this._editMode
+      ? Math.max(Number(bounds.height_m) || 8, 40)
+      : Math.max(1, Number(bounds.height_m) || 8);
     const x = Math.round(Math.min(maxW, Math.max(0, pt.x)) * 100) / 100;
     const y = Math.round(Math.min(maxH, Math.max(0, pt.y)) * 100) / 100;
     return [x, y];
@@ -1210,6 +1401,38 @@ class EchoMapCard extends HTMLElement {
     } else if (kind === "stair" && this._draftStairs[index]) {
       this._draftStairs[index].x = coords[0];
       this._draftStairs[index].y = coords[1];
+    } else if (kind === "room-move" && this._draftRooms[index]) {
+      const { startX, startY, origPolygon, origBBox } = this._dragState;
+      const dx = Math.max(-origBBox.x, coords[0] - startX);
+      const dy = Math.max(-origBBox.y, coords[1] - startY);
+      const movedPoly = origPolygon.map((pt) => [
+        Math.round((Number(pt[0]) + dx) * 100) / 100,
+        Math.round((Number(pt[1]) + dy) * 100) / 100,
+      ]);
+      const room = this._draftRooms[index];
+      room.polygon = movedPoly;
+      room.x = Math.round((origBBox.x + dx) * 100) / 100;
+      room.y = Math.round((origBBox.y + dy) * 100) / 100;
+      room.width_m = origBBox.width_m;
+      room.height_m = origBBox.height_m;
+      this._renderRooms(this._draftRooms, (this._snapshot && this._snapshot.targets) || []);
+    } else if (kind === "room-resize" && this._draftRooms[index]) {
+      const { origPolygon, origBBox } = this._dragState;
+      const newW = Math.round(Math.max(0.8, coords[0] - origBBox.x) * 100) / 100;
+      const newH = Math.round(Math.max(0.8, coords[1] - origBBox.y) * 100) / 100;
+      const sx = newW / Math.max(0.1, origBBox.width_m);
+      const sy = newH / Math.max(0.1, origBBox.height_m);
+      const resizedPoly = origPolygon.map((pt) => [
+        Math.round((origBBox.x + (Number(pt[0]) - origBBox.x) * sx) * 100) / 100,
+        Math.round((origBBox.y + (Number(pt[1]) - origBBox.y) * sy) * 100) / 100,
+      ]);
+      const room = this._draftRooms[index];
+      room.polygon = resizedPoly;
+      room.x = origBBox.x;
+      room.y = origBBox.y;
+      room.width_m = newW;
+      room.height_m = newH;
+      this._renderRooms(this._draftRooms, (this._snapshot && this._snapshot.targets) || []);
     }
     this._renderWallsStairsAndNodes();
     this._renderTargets((this._snapshot && this._snapshot.targets) || []);
@@ -1231,7 +1454,14 @@ class EchoMapCard extends HTMLElement {
         // Ignore if capture was not held.
       }
     }
+    const wasRoomDrag =
+      this._dragState.kind === "room-move" ||
+      this._dragState.kind === "room-resize" ||
+      this._dragState.kind === "node";
     this._dragState = null;
+    if (wasRoomDrag && this._editMode) {
+      this._render();
+    }
   }
 
   _belongsToFloor(itemFloorId, activeFloorId, defaultFloorId) {
@@ -1260,7 +1490,9 @@ class EchoMapCard extends HTMLElement {
       stairs: [],
       targets: [],
     };
-    const bounds = snap.bounds || { width_m: 11.5, height_m: 8.2 };
+    const bounds = this._editMode
+      ? this._computeDraftBounds()
+      : snap.bounds || { width_m: 11.5, height_m: 8.2 };
     const widthM = Math.max(1, Number(bounds.width_m) || 11.5);
     const heightM = Math.max(1, Number(bounds.height_m) || 8.2);
     const is3d = this._viewMode === "3d" && this._isMultiFloor() && !this._editMode;
@@ -1277,7 +1509,8 @@ class EchoMapCard extends HTMLElement {
         `${-pad} ${-pad} ${widthM + 2 * pad} ${heightM + 2 * pad}`
       );
       this._renderGrid(widthM, heightM);
-      this._renderRooms(snap.rooms || [], snap.targets || []);
+      const activeRooms = this._editMode ? this._draftRooms : snap.rooms || [];
+      this._renderRooms(activeRooms, snap.targets || []);
       this._renderWallsStairsAndNodes();
       this._renderTargets(snap.targets || []);
       this._renderEditHandles();
@@ -1407,7 +1640,7 @@ class EchoMapCard extends HTMLElement {
       visibleTargets.map((t) => t.area_id).filter((id) => Boolean(id))
     );
 
-    for (const room of rooms) {
+    rooms.forEach((room, roomIndex) => {
       if (
         !this._belongsToFloor(
           room && room.floor_id,
@@ -1415,20 +1648,56 @@ class EchoMapCard extends HTMLElement {
           defaultFloorId
         )
       ) {
-        continue;
+        return;
       }
       const poly = Array.isArray(room.polygon) ? room.polygon : [];
       if (poly.length < 3) {
-        continue;
+        return;
       }
+      const aid = room.area_id ? String(room.area_id) : "";
+      const isSelected = this._editMode && aid && this._selectedRoomId === aid;
       const pointsAttr = poly.map((p) => `${p[0]},${p[1]}`).join(" ");
       const isOccupied = occupiedAreas.has(room.area_id);
-      layer.appendChild(
-        _svgEl("polygon", {
-          points: pointsAttr,
-          class: `room-poly${isOccupied ? " occupied" : ""}`,
-        })
-      );
+      const polyEl = _svgEl("polygon", {
+        points: pointsAttr,
+        class: `room-poly${isOccupied ? " occupied" : ""}${this._editMode ? " editable" : ""}${isSelected ? " selected" : ""}`,
+        "data-area-id": aid,
+      });
+      if (this._editMode && aid) {
+        polyEl.addEventListener("pointerdown", (ev) => {
+          ev.stopPropagation();
+          const coords = this._clientToMeters(ev.clientX, ev.clientY);
+          const bbox = this._computePolygonBBox(poly);
+          if (!coords || !bbox) {
+            return;
+          }
+          this._selectedRoomId = aid;
+          this._selectedNodeId = null;
+          this._selectedStairIndex = null;
+          this._dragState = {
+            kind: "room-move",
+            index: roomIndex,
+            startX: coords[0],
+            startY: coords[1],
+            origPolygon: _cloneList(poly),
+            origBBox: bbox,
+          };
+          if (
+            this._svg &&
+            typeof this._svg.setPointerCapture === "function" &&
+            ev.pointerId !== undefined
+          ) {
+            try {
+              this._svg.setPointerCapture(ev.pointerId);
+            } catch (_err) {
+              // Ignore in synthetic environments.
+            }
+          }
+          this._renderEditPanel();
+          this._renderEditHandles();
+        });
+      }
+      layer.appendChild(polyEl);
 
       let sumX = 0;
       let sumY = 0;
@@ -1449,7 +1718,7 @@ class EchoMapCard extends HTMLElement {
       });
       label.textContent = room.name || room.area_id || "";
       layer.appendChild(label);
-    }
+    });
   }
 
   _renderWallsStairsAndNodes() {
@@ -1850,6 +2119,51 @@ class EchoMapCard extends HTMLElement {
       });
     };
 
+    this._draftRooms.forEach((room, index) => {
+      if (
+        !this._belongsToFloor(
+          room && room.floor_id,
+          activeFloorId,
+          defaultFloorId
+        )
+      ) {
+        return;
+      }
+      const bbox = this._computePolygonBBox(room && room.polygon);
+      if (!bbox) {
+        return;
+      }
+      const aid = room.area_id ? String(room.area_id) : "";
+      const isSelected = Boolean(aid && this._selectedRoomId === aid);
+      const handle = _svgEl("rect", {
+        x: bbox.x + bbox.width_m - 0.14,
+        y: bbox.y + bbox.height_m - 0.14,
+        width: 0.28,
+        height: 0.28,
+        rx: 0.05,
+        class: `edit-handle room-resize-handle${isSelected ? " selected" : ""}`,
+        "data-room-id": aid,
+      });
+      bindDrag(
+        handle,
+        {
+          kind: "room-resize",
+          index,
+          origBBox: bbox,
+          origPolygon: _cloneList(room.polygon),
+        },
+        () => {
+          if (aid && this._selectedRoomId !== aid) {
+            this._selectedRoomId = aid;
+            this._selectedNodeId = null;
+            this._selectedStairIndex = null;
+            this._renderEditPanel();
+          }
+        }
+      );
+      layer.appendChild(handle);
+    });
+
     this._draftNodes.forEach((node, index) => {
       if (!node || node.x === undefined || node.y === undefined) {
         return;
@@ -1872,6 +2186,7 @@ class EchoMapCard extends HTMLElement {
       bindDrag(handle, { kind: "node", index }, () => {
         if (nid && this._selectedNodeId !== nid) {
           this._selectedNodeId = nid;
+          this._selectedRoomId = null;
           this._selectedStairIndex = null;
           this._renderEditPanel();
         }
@@ -1928,6 +2243,7 @@ class EchoMapCard extends HTMLElement {
         if (this._selectedStairIndex !== index) {
           this._selectedStairIndex = index;
           this._selectedNodeId = null;
+          this._selectedRoomId = null;
           this._renderEditPanel();
         }
       });
@@ -2255,7 +2571,94 @@ class EchoMapCard extends HTMLElement {
       this._editPanelEl.appendChild(sec);
     }
 
-    // 2. Selected Node on Plan
+    // 2. Selected Room on Plan
+    if (this._selectedRoomId) {
+      const selectedRoom = this._draftRooms.find(
+        (r) => r && String(r.area_id) === this._selectedRoomId
+      );
+      if (selectedRoom) {
+        const bbox = this._computePolygonBBox(selectedRoom.polygon);
+        const sec = document.createElement("div");
+        sec.className = "edit-section";
+        const title = document.createElement("span");
+        title.className = "edit-section-title";
+        title.textContent = "Pièce sélectionnée";
+        sec.appendChild(title);
+
+        const row = document.createElement("div");
+        row.className = "edit-row selected";
+        const label = document.createElement("span");
+        label.className = "edit-row-label";
+        const dimsText = bbox
+          ? ` (${bbox.width_m.toFixed(1)}×${bbox.height_m.toFixed(1)} m)`
+          : "";
+        label.textContent = `${selectedRoom.name || selectedRoom.area_id}${dimsText}`;
+
+        const controls = document.createElement("div");
+        controls.className = "edit-row-controls";
+        if (floors.length > 0) {
+          const currentFloor = selectedRoom.floor_id
+            ? String(selectedRoom.floor_id)
+            : "";
+          const select = this._buildFloorSelect(currentFloor, true, (val) =>
+            this._setRoomFloor(String(selectedRoom.area_id), val)
+          );
+          controls.appendChild(select);
+        }
+        row.append(label, controls);
+        sec.appendChild(row);
+        this._editPanelEl.appendChild(sec);
+      }
+    }
+
+    // 2b. Rooms Floor List
+    if (floors.length > 0 && this._draftRooms.length > 0) {
+      const sec = document.createElement("div");
+      sec.className = "edit-section";
+      const head = document.createElement("div");
+      head.className = "edit-section-head";
+      const title = document.createElement("span");
+      title.className = "edit-section-title";
+      title.textContent = `Pièces (${this._draftRooms.length})`;
+      head.appendChild(title);
+      sec.appendChild(head);
+
+      for (const room of this._draftRooms) {
+        const aid = room && room.area_id ? String(room.area_id) : "";
+        if (!aid) {
+          continue;
+        }
+        const row = document.createElement("div");
+        row.className = `edit-row${this._selectedRoomId === aid ? " selected" : ""}`;
+        const label = document.createElement("span");
+        label.className = "edit-row-label";
+        label.textContent = room.name || aid;
+        label.style.cursor = "pointer";
+        label.addEventListener("click", () => {
+          this._selectedRoomId = aid;
+          this._selectedNodeId = null;
+          this._selectedStairIndex = null;
+          if (room.floor_id) {
+            this._selectedFloorId = String(room.floor_id);
+          }
+          this._render();
+        });
+
+        const controls = document.createElement("div");
+        controls.className = "edit-row-controls";
+        const select = this._buildFloorSelect(
+          room.floor_id ? String(room.floor_id) : "",
+          true,
+          (val) => this._setRoomFloor(aid, val)
+        );
+        controls.appendChild(select);
+        row.append(label, controls);
+        sec.appendChild(row);
+      }
+      this._editPanelEl.appendChild(sec);
+    }
+
+    // 3. Selected Node on Plan
     if (floors.length > 0 && this._selectedNodeId) {
       const selectedNode = this._draftNodes.find(
         (n) => n && String(n.id) === this._selectedNodeId

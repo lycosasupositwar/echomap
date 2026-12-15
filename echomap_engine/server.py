@@ -19,6 +19,8 @@ ALLOWED_LAYOUT_KEYS = (
     "node_floor_overrides",
     "floors",
     "stairs",
+    "room_layouts",
+    "node_positions",
 )
 _MAX_BODY_BYTES = 1024 * 1024
 _LOGGER = logging.getLogger("echomap_engine.server")
@@ -107,6 +109,113 @@ def _sanitize_stairs_list(raw_stairs: Any) -> list[dict[str, Any]]:
     return cleaned
 
 
+def _sanitize_room_layouts(raw_layouts: Any) -> dict[str, dict[str, Any]]:
+    cleaned: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw_layouts, Mapping):
+        return cleaned
+    for raw_aid, raw_entry in raw_layouts.items():
+        aid = str(raw_aid or "").strip()
+        if not aid or not isinstance(raw_entry, Mapping):
+            continue
+        name = str(raw_entry.get("name") or aid).strip() or aid
+        raw_fid = raw_entry.get("floor_id")
+        floor_id = str(raw_fid).strip() if raw_fid else None
+
+        poly: list[list[float]] = []
+        raw_poly = raw_entry.get("polygon")
+        if isinstance(raw_poly, list):
+            for pt in raw_poly:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    try:
+                        px = float(pt[0])
+                        py = float(pt[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(px) and math.isfinite(py):
+                        poly.append([round(px, 3), round(py, 3)])
+            if len(poly) >= 3 and poly[0] != poly[-1]:
+                poly.append(list(poly[0]))
+
+        x_val = y_val = w_val = h_val = math.nan
+        try:
+            if "x" in raw_entry and raw_entry["x"] is not None:
+                x_val = float(raw_entry["x"])
+            if "y" in raw_entry and raw_entry["y"] is not None:
+                y_val = float(raw_entry["y"])
+            if "width_m" in raw_entry and raw_entry["width_m"] is not None:
+                w_val = float(raw_entry["width_m"])
+            if "height_m" in raw_entry and raw_entry["height_m"] is not None:
+                h_val = float(raw_entry["height_m"])
+        except (TypeError, ValueError):
+            pass
+
+        if len(poly) >= 3:
+            xs = [p[0] for p in poly]
+            ys = [p[1] for p in poly]
+            min_x, max_x = min(xs), max(xs)
+            min_y, max_y = min(ys), max(ys)
+            if not math.isfinite(x_val):
+                x_val = min_x
+            if not math.isfinite(y_val):
+                y_val = min_y
+            if not math.isfinite(w_val) or w_val <= 0.0:
+                w_val = max(0.0, max_x - min_x)
+            if not math.isfinite(h_val) or h_val <= 0.0:
+                h_val = max(0.0, max_y - min_y)
+        elif (
+            math.isfinite(x_val)
+            and math.isfinite(y_val)
+            and math.isfinite(w_val)
+            and math.isfinite(h_val)
+            and w_val > 0.0
+            and h_val > 0.0
+        ):
+            x0 = round(x_val, 3)
+            y0 = round(y_val, 3)
+            x1 = round(x0 + w_val, 3)
+            y1 = round(y0 + h_val, 3)
+            poly = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]
+        else:
+            continue
+
+        cleaned[aid] = {
+            "name": name,
+            "floor_id": floor_id,
+            "polygon": poly,
+            "x": round(x_val, 3),
+            "y": round(y_val, 3),
+            "width_m": round(max(0.0, w_val), 3),
+            "height_m": round(max(0.0, h_val), 3),
+        }
+    return cleaned
+
+
+def _sanitize_node_positions(raw_positions: Any) -> dict[str, dict[str, float]]:
+    cleaned: dict[str, dict[str, float]] = {}
+    if not isinstance(raw_positions, Mapping):
+        return cleaned
+    for raw_nid, raw_pos in raw_positions.items():
+        nid = str(raw_nid or "").strip()
+        if not nid:
+            continue
+        x_val = y_val = math.nan
+        if isinstance(raw_pos, Mapping):
+            try:
+                x_val = float(raw_pos["x"])
+                y_val = float(raw_pos["y"])
+            except (KeyError, TypeError, ValueError):
+                continue
+        elif isinstance(raw_pos, (list, tuple)) and len(raw_pos) >= 2:
+            try:
+                x_val = float(raw_pos[0])
+                y_val = float(raw_pos[1])
+            except (TypeError, ValueError):
+                continue
+        if math.isfinite(x_val) and math.isfinite(y_val):
+            cleaned[nid] = {"x": round(x_val, 3), "y": round(y_val, 3)}
+    return cleaned
+
+
 def sanitize_layout_overrides(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Extract and validate supported manual layout overrides from a payload."""
     if not isinstance(payload, Mapping):
@@ -148,7 +257,30 @@ def sanitize_layout_overrides(payload: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(payload.get("stairs"), list):
         cleaned["stairs"] = _sanitize_stairs_list(payload.get("stairs"))
 
+    if isinstance(payload.get("room_layouts"), Mapping):
+        cleaned["room_layouts"] = _sanitize_room_layouts(payload.get("room_layouts"))
+
+    if isinstance(payload.get("node_positions"), Mapping):
+        cleaned["node_positions"] = _sanitize_node_positions(payload.get("node_positions"))
+
     return cleaned
+
+
+def merge_layout_overrides(
+    existing: Mapping[str, Any],
+    incoming: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Merge incoming sanitized layout overrides into existing overrides."""
+    merged = dict(existing)
+    for key, val in incoming.items():
+        if key in {"room_layouts", "node_positions"} and isinstance(val, Mapping):
+            prev = existing.get(key)
+            combined = dict(prev) if isinstance(prev, Mapping) else {}
+            combined.update({k: dict(v) if isinstance(v, Mapping) else v for k, v in val.items()})
+            merged[key] = combined
+        else:
+            merged[key] = val
+    return merged
 
 
 def load_layout_overrides(
@@ -207,6 +339,94 @@ def apply_layout_overrides(
         or has_nfo_override
         or "stairs" in overrides
     )
+
+    elev_by_floor: dict[str, float] = {}
+    for floor in result.get("floors", []):
+        if isinstance(floor, Mapping) and floor.get("floor_id"):
+            fid = str(floor["floor_id"])
+            try:
+                elev_by_floor[fid] = float(
+                    floor.get("elevation_m", float(floor.get("level", 0)) * 2.7)
+                )
+            except (TypeError, ValueError):
+                elev_by_floor[fid] = 0.0
+
+    # Overlay room_layouts onto snapshot rooms
+    room_layouts = overrides.get("room_layouts")
+    if isinstance(room_layouts, Mapping) and room_layouts:
+        result["room_layouts"] = {
+            str(k): dict(v) for k, v in room_layouts.items() if isinstance(v, Mapping)
+        }
+        base_rooms = [
+            dict(r) for r in (result.get("rooms") or []) if isinstance(r, Mapping)
+        ]
+        rooms_by_area: dict[str, int] = {
+            str(r["area_id"]): idx
+            for idx, r in enumerate(base_rooms)
+            if r.get("area_id")
+        }
+        for aid, layout in room_layouts.items():
+            if not isinstance(layout, Mapping):
+                continue
+            aid_str = str(aid).strip()
+            if not aid_str:
+                continue
+            if aid_str in rooms_by_area:
+                room = base_rooms[rooms_by_area[aid_str]]
+            else:
+                room = {"area_id": aid_str}
+                rooms_by_area[aid_str] = len(base_rooms)
+                base_rooms.append(room)
+            if layout.get("name"):
+                room["name"] = str(layout["name"])
+            if "floor_id" in layout:
+                raw_fid = layout.get("floor_id")
+                room["floor_id"] = str(raw_fid).strip() if raw_fid else None
+            if isinstance(layout.get("polygon"), list):
+                room["polygon"] = [list(p) for p in layout["polygon"]]
+            for num_k in ("x", "y", "width_m", "height_m"):
+                if num_k in layout:
+                    room[num_k] = layout[num_k]
+            if is_multifloor_ctx:
+                rfid = room.get("floor_id")
+                room["z"] = round(elev_by_floor.get(rfid, 0.0), 3) if rfid else 0.0
+        result["rooms"] = base_rooms
+
+    # Overlay node_positions onto snapshot nodes
+    node_positions = overrides.get("node_positions")
+    if isinstance(node_positions, Mapping) and node_positions:
+        result["node_positions"] = {
+            str(k): dict(v) for k, v in node_positions.items() if isinstance(v, Mapping)
+        }
+        base_nodes = [
+            dict(n) for n in (result.get("nodes") or []) if isinstance(n, Mapping)
+        ]
+        nodes_by_id: dict[str, int] = {
+            str(n["id"]): idx
+            for idx, n in enumerate(base_nodes)
+            if n.get("id")
+        }
+        for raw_nid, pos in node_positions.items():
+            nid = str(raw_nid or "").strip()
+            if not nid or not isinstance(pos, Mapping):
+                continue
+            try:
+                nx = round(float(pos["x"]), 3)
+                ny = round(float(pos["y"]), 3)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (math.isfinite(nx) and math.isfinite(ny)):
+                continue
+            if nid in nodes_by_id:
+                node_obj = base_nodes[nodes_by_id[nid]]
+                node_obj["x"] = nx
+                node_obj["y"] = ny
+            else:
+                node_obj = {"id": nid, "x": nx, "y": ny}
+                nodes_by_id[nid] = len(base_nodes)
+                base_nodes.append(node_obj)
+        result["nodes"] = base_nodes
+
     if is_multifloor_ctx and (
         not nodes_from_override or override_nodes_have_floor or has_nfo_override
     ):
@@ -217,17 +437,6 @@ def apply_layout_overrides(
         )
         if has_nfo_override or "node_floor_overrides" in result:
             result["node_floor_overrides"] = active_nfo
-
-        elev_by_floor: dict[str, float] = {}
-        for floor in result.get("floors", []):
-            if isinstance(floor, Mapping) and floor.get("floor_id"):
-                fid = str(floor["floor_id"])
-                try:
-                    elev_by_floor[fid] = float(
-                        floor.get("elevation_m", float(floor.get("level", 0)) * 2.7)
-                    )
-                except (TypeError, ValueError):
-                    elev_by_floor[fid] = 0.0
 
         raw_nodes = result.get("nodes")
         if isinstance(raw_nodes, list):
@@ -256,6 +465,36 @@ def apply_layout_overrides(
                 updated_nodes.append(item)
             result["nodes"] = updated_nodes
             result["unassigned_nodes"] = sorted(unassigned)
+
+    if (isinstance(room_layouts, Mapping) and room_layouts) or (
+        isinstance(node_positions, Mapping) and node_positions
+    ):
+        xs: list[float] = []
+        ys: list[float] = []
+        for room in result.get("rooms", []):
+            if isinstance(room, Mapping) and isinstance(room.get("polygon"), list):
+                for pt in room["polygon"]:
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        try:
+                            xs.append(float(pt[0]))
+                            ys.append(float(pt[1]))
+                        except (TypeError, ValueError):
+                            pass
+        for node in result.get("nodes", []):
+            if isinstance(node, Mapping) and "x" in node and "y" in node:
+                try:
+                    xs.append(float(node["x"]))
+                    ys.append(float(node["y"]))
+                except (TypeError, ValueError):
+                    pass
+        if xs and ys:
+            cur_bounds = dict(result.get("bounds") or {})
+            cur_w = float(cur_bounds.get("width_m", 0.0) or 0.0)
+            cur_h = float(cur_bounds.get("height_m", 0.0) or 0.0)
+            result["bounds"] = {
+                "width_m": round(max(cur_w, max(xs) + 0.6), 3),
+                "height_m": round(max(cur_h, max(ys) + 0.6), 3),
+            }
     return result
 
 
@@ -440,8 +679,9 @@ class EchoMapEngineServer:
                 return
 
             sanitized_incoming = sanitize_layout_overrides(payload)
-            merged_payload = dict(self._layout_overrides)
-            merged_payload.update(sanitized_incoming)
+            merged_payload = merge_layout_overrides(
+                self._layout_overrides, sanitized_incoming
+            )
             saved = save_layout_overrides(merged_payload, self._layout_path)
             self._layout_overrides = saved
             if self._on_layout_saved is not None:

@@ -16,8 +16,13 @@ try:
     from .map_solver import (
         RadioPropagationModel,
         build_spatial_map,
+        compute_plan_bounds,
+        generate_initial_room_layouts,
+        infer_walls,
         normalize_floors,
+        place_nodes_with_rooms_and_overrides,
         resolve_node_floors,
+        solve_node_positions,
     )
     from .particle_tracker import DoorEvent, ParticleTracker, PlugState, RadioLink
     from .server import (
@@ -31,8 +36,13 @@ except ImportError:
     from map_solver import (
         RadioPropagationModel,
         build_spatial_map,
+        compute_plan_bounds,
+        generate_initial_room_layouts,
+        infer_walls,
         normalize_floors,
+        place_nodes_with_rooms_and_overrides,
         resolve_node_floors,
+        solve_node_positions,
     )
     from particle_tracker import DoorEvent, ParticleTracker, PlugState, RadioLink
     from server import (
@@ -511,7 +521,7 @@ class DemoScenarioSimulator:
         self._step_idx = 0
 
     def set_layout_overrides(self, overrides: Mapping[str, Any]) -> None:
-        """Apply persisted floor, stair, or node_floor_overrides updates immediately."""
+        """Apply persisted floor, stair, room_layouts, node_positions, or node_floor_overrides updates."""
         if not isinstance(overrides, Mapping):
             return
         if isinstance(overrides.get("floors"), list) and overrides["floors"]:
@@ -524,6 +534,61 @@ class DemoScenarioSimulator:
                 for k, v in overrides["node_floor_overrides"].items()
                 if str(k).strip() and v is not None and str(v).strip()
             }
+        if isinstance(overrides.get("room_layouts"), Mapping):
+            elev_by_floor = _floor_elevation_map(self._floors)
+            merged_rooms = generate_initial_room_layouts(
+                self._rooms,
+                room_layouts=overrides["room_layouts"],
+            )
+            self._rooms = [_enrich_room_3d(r, elev_by_floor) for r in merged_rooms]
+        if isinstance(overrides.get("node_positions"), Mapping):
+            pos_map = overrides["node_positions"]
+            by_id: dict[str, dict[str, Any]] = {
+                str(n["id"]): dict(n)
+                for n in self._nodes
+                if isinstance(n, Mapping) and n.get("id")
+            }
+            for raw_nid, raw_pos in pos_map.items():
+                nid = str(raw_nid or "").strip()
+                if not nid or not isinstance(raw_pos, Mapping):
+                    continue
+                try:
+                    nx = round(float(raw_pos["x"]), 3)
+                    ny = round(float(raw_pos["y"]), 3)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not (math.isfinite(nx) and math.isfinite(ny)):
+                    continue
+                if nid in by_id:
+                    by_id[nid]["x"] = nx
+                    by_id[nid]["y"] = ny
+                else:
+                    by_id[nid] = {
+                        "id": nid,
+                        "x": nx,
+                        "y": ny,
+                        "ha_floor_id": None,
+                        "floor_id": self._node_floor_overrides.get(nid),
+                        "z": 0.0,
+                    }
+            self._nodes = list(by_id.values())
+        if isinstance(overrides.get("inferred_walls"), list):
+            elev_by_floor = _floor_elevation_map(self._floors)
+            self._walls = [
+                _enrich_wall_3d(w, elev_by_floor)
+                for w in overrides["inferred_walls"]
+                if isinstance(w, Mapping)
+            ]
+        node_xy = {
+            str(n["id"]): (float(n["x"]), float(n["y"]))
+            for n in self._nodes
+            if isinstance(n, Mapping) and n.get("id") and "x" in n and "y" in n
+        }
+        computed_bounds = compute_plan_bounds(self._rooms, node_xy)
+        self._bounds = {
+            "width_m": max(float(self._bounds.get("width_m", 0.0)), computed_bounds["width_m"]),
+            "height_m": max(float(self._bounds.get("height_m", 0.0)), computed_bounds["height_m"]),
+        }
 
     @staticmethod
     def _demo_trajectory(step_idx: int) -> tuple[float, float, str]:
@@ -763,7 +828,12 @@ class LiveIngestionPipeline:
         self._floors: list[dict[str, Any]] = []
         self._stairs: list[dict[str, Any]] = []
         self._ha_node_floors: dict[str, str | None] = {}
+        self._ha_node_areas: dict[str, str | None] = {}
+        self._ha_node_meta: dict[str, dict[str, Any]] = {}
         self._node_floor_overrides: dict[str, str] = {}
+        self._room_layouts: dict[str, dict[str, Any]] = {}
+        self._saved_node_positions: dict[str, dict[str, float]] = {}
+        self._wall_overrides: list[dict[str, Any]] | None = None
         self._previous_positions: dict[str, tuple[float, float]] = {}
         self._last_map_snapshot: dict[str, Any] = {
             "bounds": {"width_m": 0.0, "height_m": 0.0},
@@ -914,124 +984,223 @@ class LiveIngestionPipeline:
                         nodes=(matched_node, other_id),
                     )
                 )
-            elif self._rooms:
-                low_sensor = sensor_id.lower()
-                target_room = next(
-                    (
-                        r
-                        for r in self._rooms
-                        if str(r.get("area_id", "")).lower() in low_sensor
-                        or str(r.get("name", "")).lower() in low_sensor
-                    ),
-                    self._rooms[0],
-                )
-                centroid = _room_centroid(target_room)
-                if centroid is not None:
-                    cx, cy = centroid
-                    links.append(
-                        RadioLink(
-                            link_id=f"csi_room:{sensor_id}",
-                            start=(max(0.1, cx - 0.4), max(0.1, cy - 0.4)),
-                            end=(cx + 0.4, cy + 0.4),
-                            intensity=intensity,
-                            kind="csi",
-                            nodes=(sensor_id,),
-                        )
+            else:
+                active_rooms = self._last_map_snapshot.get("rooms") or self._rooms
+                if active_rooms:
+                    low_sensor = sensor_id.lower()
+                    target_room = next(
+                        (
+                            r
+                            for r in active_rooms
+                            if str(r.get("area_id", "")).lower() in low_sensor
+                            or str(r.get("name", "")).lower() in low_sensor
+                        ),
+                        active_rooms[0],
                     )
+                    centroid = _room_centroid(target_room)
+                    if centroid is not None:
+                        cx, cy = centroid
+                        links.append(
+                            RadioLink(
+                                link_id=f"csi_room:{sensor_id}",
+                                start=(max(0.1, cx - 0.4), max(0.1, cy - 0.4)),
+                                end=(cx + 0.4, cy + 0.4),
+                                intensity=intensity,
+                                kind="csi",
+                                floor_id=target_room.get("floor_id"),
+                                nodes=(sensor_id,),
+                            )
+                        )
         return links
 
     def _recompute_topology_snapshot(self) -> None:
+        rooms_built = generate_initial_room_layouts(
+            self._rooms,
+            room_layouts=self._room_layouts or None,
+        )
+        room_floor_by_area = {
+            str(r["area_id"]): (str(r["floor_id"]).strip() if r.get("floor_id") else None)
+            for r in rooms_built
+            if r.get("area_id")
+        }
+
         multifloor_active = bool(
             self._floors
             or self._stairs
             or self._ha_node_floors
             or self._node_floor_overrides
-            or any("floor_id" in r for r in self._rooms)
+            or any("floor_id" in r for r in rooms_built)
         )
         elev_by_floor = _floor_elevation_map(self._floors)
 
+        all_node_ids_set: set[str] = set()
+        for a, b in self._ftm_distances:
+            all_node_ids_set.add(a)
+            all_node_ids_set.add(b)
+        for a, b in self._lqi_matrix:
+            all_node_ids_set.add(a)
+            all_node_ids_set.add(b)
+        all_node_ids_set.update(nid for nid in self._ha_node_floors if nid)
+        all_node_ids_set.update(nid for nid in self._ha_node_areas if nid)
+        all_node_ids_set.update(nid for nid in self._node_floor_overrides if nid)
+        all_node_ids_set.update(nid for nid in self._saved_node_positions if nid)
+        for existing in self._last_map_snapshot.get("nodes", []):
+            if isinstance(existing, Mapping) and existing.get("id"):
+                all_node_ids_set.add(str(existing["id"]).strip())
+        all_node_ids = sorted(all_node_ids_set)
+
+        effective_ha_floors: dict[str, str | None] = {}
+        for nid in all_node_ids:
+            if nid in self._ha_node_floors and self._ha_node_floors[nid] is not None:
+                effective_ha_floors[nid] = self._ha_node_floors[nid]
+            else:
+                area_id = self._ha_node_areas.get(nid)
+                if area_id and room_floor_by_area.get(area_id):
+                    effective_ha_floors[nid] = room_floor_by_area[area_id]
+                elif nid in self._ha_node_floors:
+                    effective_ha_floors[nid] = self._ha_node_floors[nid]
+
+        resolved_floors = (
+            resolve_node_floors(
+                all_node_ids,
+                ha_node_floors=effective_ha_floors,
+                node_floor_overrides=self._node_floor_overrides,
+            )
+            if multifloor_active
+            else {}
+        )
+
+        radio_linked_nodes: set[str] = set()
+        for a, b in self._ftm_distances:
+            radio_linked_nodes.add(a)
+            radio_linked_nodes.add(b)
+        for a, b in self._lqi_matrix:
+            radio_linked_nodes.add(a)
+            radio_linked_nodes.add(b)
+
+        radio_positions: dict[str, tuple[float, float]] = {}
         if self._ftm_distances or self._lqi_matrix:
-            map_snap = compute_map_snapshot(
+            radio_positions = solve_node_positions(
                 ftm_distances=self._ftm_distances or None,
                 lqi_matrix=self._lqi_matrix or None,
-                node_ids=list(self._ha_node_floors.keys()) or None,
+                node_ids=all_node_ids or None,
                 previous_positions=self._previous_positions or None,
                 floors=self._floors if multifloor_active else None,
-                node_floors=self._ha_node_floors if multifloor_active else None,
+                node_floors=effective_ha_floors if multifloor_active else None,
                 node_floor_overrides=(
                     self._node_floor_overrides if multifloor_active else None
                 ),
-                stairs=self._stairs if multifloor_active else None,
             )
-            self._previous_positions = {
-                str(n["id"]): (float(n["x"]), float(n["y"]))
-                for n in map_snap.get("nodes", [])
-                if isinstance(n, Mapping) and "id" in n
-            }
+
+        has_room_attached_node = any(
+            (self._ha_node_areas.get(nid) or "") in room_floor_by_area
+            for nid in all_node_ids
+        )
+        pure_radio_only = (
+            bool(self._ftm_distances or self._lqi_matrix)
+            and not self._saved_node_positions
+            and not has_room_attached_node
+            and not rooms_built
+            and all(nid in radio_linked_nodes for nid in all_node_ids)
+        )
+
+        if pure_radio_only:
+            positions = radio_positions
         else:
-            existing_nodes = list(self._last_map_snapshot.get("nodes", []))
-            if multifloor_active:
-                resolved = resolve_node_floors(
-                    [
-                        *[str(n.get("id")) for n in existing_nodes if isinstance(n, Mapping) and n.get("id")],
-                        *self._ha_node_floors.keys(),
-                        *self._node_floor_overrides.keys(),
-                    ],
-                    ha_node_floors=self._ha_node_floors,
-                    node_floor_overrides=self._node_floor_overrides,
-                )
-                existing_by_id = {
-                    str(n["id"]): dict(n)
-                    for n in existing_nodes
-                    if isinstance(n, Mapping) and n.get("id")
-                }
-                rebuilt_nodes: list[dict[str, Any]] = []
-                for nid in sorted(resolved.keys()):
-                    node_item = existing_by_id.get(nid, {"id": nid, "x": 0.0, "y": 0.0})
-                    if nid in self._ha_node_floors:
-                        node_item["ha_floor_id"] = self._ha_node_floors[nid]
-                    fid = resolved[nid]
-                    node_item["floor_id"] = fid
-                    node_item["z"] = round(elev_by_floor.get(fid, 0.0), 3) if fid else 0.0
-                    rebuilt_nodes.append(node_item)
-                existing_nodes = rebuilt_nodes
+            positions = place_nodes_with_rooms_and_overrides(
+                all_node_ids,
+                rooms=rooms_built,
+                node_areas=self._ha_node_areas,
+                resolved_node_floors=resolved_floors if multifloor_active else None,
+                saved_node_positions=self._saved_node_positions or None,
+                radio_positions=radio_positions or None,
+                radio_linked_nodes=radio_linked_nodes,
+            )
 
-            map_snap = {
-                "bounds": _rooms_bounds(self._rooms),
-                "nodes": existing_nodes,
-                "inferred_walls": list(
-                    self._last_map_snapshot.get("inferred_walls", [])
-                ),
+        self._previous_positions = dict(positions)
+
+        if self._wall_overrides is not None:
+            walls_list = [
+                _enrich_wall_3d(w, elev_by_floor) if multifloor_active else dict(w)
+                for w in self._wall_overrides
+            ]
+        else:
+            walls_objs = infer_walls(
+                positions,
+                lqi_matrix=self._lqi_matrix or None,
+                resolved_node_floors=resolved_floors if multifloor_active else None,
+                floor_elevations=elev_by_floor if multifloor_active else None,
+                include_3d_fields=multifloor_active,
+            )
+            walls_list = [w.to_dict() for w in walls_objs]
+
+        bounds = compute_plan_bounds(rooms_built, positions)
+        if pure_radio_only and positions:
+            xs = [pos[0] for pos in positions.values()]
+            ys = [pos[1] for pos in positions.values()]
+            bounds = {
+                "width_m": round(max(xs) - min(xs), 3),
+                "height_m": round(max(ys) - min(ys), 3),
             }
-            if multifloor_active:
-                map_snap["floors"] = normalize_floors(self._floors)
-                map_snap["stairs"] = [dict(s) for s in self._stairs]
-                map_snap["node_floor_overrides"] = dict(self._node_floor_overrides)
-                map_snap["unassigned_nodes"] = sorted(
-                    str(n["id"])
-                    for n in existing_nodes
-                    if isinstance(n, Mapping) and n.get("id") and not n.get("floor_id")
-                )
 
-        if self._rooms:
-            rooms_copy = (
-                [_enrich_room_3d(r, elev_by_floor) for r in self._rooms]
+        node_entries: list[dict[str, Any]] = []
+        unassigned_nodes: list[str] = []
+        for nid in sorted(positions.keys()):
+            px, py = positions[nid]
+            entry: dict[str, Any] = {
+                "id": nid,
+                "x": round(px, 3),
+                "y": round(py, 3),
+            }
+            meta = self._ha_node_meta.get(nid)
+            if meta:
+                for mkey in ("name", "kind", "entity_id"):
+                    if meta.get(mkey):
+                        entry[mkey] = meta[mkey]
+            area_id = self._ha_node_areas.get(nid)
+            if area_id:
+                entry["area_id"] = area_id
+            if multifloor_active:
+                fid = resolved_floors.get(nid)
+                entry["floor_id"] = fid
+                entry["z"] = round(elev_by_floor.get(fid, 0.0), 3) if fid else 0.0
+                if nid in effective_ha_floors:
+                    entry["ha_floor_id"] = effective_ha_floors[nid]
+                if not fid:
+                    unassigned_nodes.append(nid)
+            node_entries.append(entry)
+
+        map_snap: dict[str, Any] = {
+            "bounds": bounds,
+            "nodes": node_entries,
+            "inferred_walls": walls_list,
+        }
+        if multifloor_active:
+            map_snap["floors"] = normalize_floors(self._floors)
+            map_snap["stairs"] = [dict(s) for s in self._stairs]
+            map_snap["node_floor_overrides"] = dict(self._node_floor_overrides)
+            map_snap["unassigned_nodes"] = sorted(unassigned_nodes)
+
+        if rooms_built:
+            map_snap["rooms"] = (
+                [_enrich_room_3d(r, elev_by_floor) for r in rooms_built]
                 if multifloor_active
-                else [dict(r) for r in self._rooms]
+                else [dict(r) for r in rooms_built]
             )
-            map_snap["rooms"] = rooms_copy
-            if (
-                float(map_snap.get("bounds", {}).get("width_m", 0.0)) <= 0.0
-                and float(map_snap.get("bounds", {}).get("height_m", 0.0)) <= 0.0
-            ):
-                map_snap["bounds"] = _rooms_bounds(rooms_copy)
         else:
-            map_snap.setdefault("rooms", [])
+            map_snap["rooms"] = []
+
+        if self._room_layouts:
+            map_snap["room_layouts"] = {k: dict(v) for k, v in self._room_layouts.items()}
+        if self._saved_node_positions:
+            map_snap["node_positions"] = {
+                k: dict(v) for k, v in self._saved_node_positions.items()
+            }
 
         self._last_map_snapshot = map_snap
 
     def set_layout_overrides(self, overrides: Mapping[str, Any]) -> dict[str, Any]:
-        """Apply persisted floor/stair/node_floor_overrides and recompute snapshot."""
+        """Apply persisted floor/stair/room_layouts/node_positions overrides and recompute."""
         if isinstance(overrides, Mapping):
             if isinstance(overrides.get("floors"), list) and overrides["floors"]:
                 self._floors = normalize_floors(overrides["floors"])
@@ -1045,6 +1214,27 @@ class LiveIngestionPipeline:
                     for k, v in overrides["node_floor_overrides"].items()
                     if str(k).strip() and v is not None and str(v).strip()
                 }
+            if isinstance(overrides.get("room_layouts"), Mapping):
+                for raw_aid, raw_layout in overrides["room_layouts"].items():
+                    aid = str(raw_aid or "").strip()
+                    if aid and isinstance(raw_layout, Mapping):
+                        self._room_layouts[aid] = dict(raw_layout)
+            if isinstance(overrides.get("node_positions"), Mapping):
+                for raw_nid, raw_pos in overrides["node_positions"].items():
+                    nid = str(raw_nid or "").strip()
+                    if not nid or not isinstance(raw_pos, Mapping):
+                        continue
+                    try:
+                        nx = round(float(raw_pos["x"]), 3)
+                        ny = round(float(raw_pos["y"]), 3)
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if math.isfinite(nx) and math.isfinite(ny):
+                        self._saved_node_positions[nid] = {"x": nx, "y": ny}
+            if isinstance(overrides.get("inferred_walls"), list):
+                self._wall_overrides = [
+                    dict(w) for w in overrides["inferred_walls"] if isinstance(w, Mapping)
+                ]
         self._recompute_topology_snapshot()
         return self.step()
 
@@ -1106,10 +1296,19 @@ class LiveIngestionPipeline:
                 nid = str(raw_node.get("id") or raw_node.get("entity_id") or "").strip()
                 if not nid:
                     continue
+                raw_area = raw_node.get("area_id")
+                area_id = str(raw_area).strip() if raw_area else None
+                self._ha_node_areas[nid] = area_id
+                meta: dict[str, Any] = {}
+                for mkey in ("name", "kind", "entity_id"):
+                    if raw_node.get(mkey):
+                        meta[mkey] = str(raw_node[mkey]).strip()
+                if meta:
+                    self._ha_node_meta[nid] = meta
                 raw_fid = raw_node.get("floor_id")
                 fid = str(raw_fid).strip() if raw_fid else None
-                if fid is None and raw_node.get("area_id"):
-                    fid = room_floor_by_area.get(str(raw_node["area_id"]).strip())
+                if fid is None and area_id:
+                    fid = room_floor_by_area.get(area_id)
                 self._ha_node_floors[nid] = fid
             topology_dirty = True
 
@@ -1204,7 +1403,11 @@ async def run_engine(
                 srv.update_snapshot(simulator.next_snapshot())
             return
         snap = live_pipeline.set_layout_overrides(saved_overrides)
-        if srv is not None and live_pipeline.has_data:
+        if srv is not None and (
+            live_pipeline.has_data
+            or bool(saved_overrides.get("room_layouts"))
+            or bool(saved_overrides.get("node_positions"))
+        ):
             srv.update_snapshot(snap)
 
     def _handle_ingest(payload: Mapping[str, Any]) -> dict[str, Any]:

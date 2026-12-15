@@ -11,14 +11,50 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import inspect
 import json
+import logging
 import time
-from typing import Any, Awaitable, Callable, Mapping, Protocol
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol
 
+try:
+    from homeassistant.components import mqtt as ha_mqtt
+except ImportError:  # pragma: no cover - optional in standalone unit tests
+    ha_mqtt = None  # type: ignore[assignment]
+
+try:
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+except ImportError:  # pragma: no cover - optional in standalone unit tests
+    dr = None  # type: ignore[assignment]
+    er = None  # type: ignore[assignment]
+
+DEFAULT_Z2M_BASE_TOPIC = "zigbee2mqtt"
 DEFAULT_Z2M_REQUEST_TOPIC = "zigbee2mqtt/bridge/request/networkmap"
 DEFAULT_Z2M_RESPONSE_TOPIC = "zigbee2mqtt/bridge/response/networkmap"
 DEFAULT_POLL_INTERVAL_SECONDS = 900.0
 
+_LOGGER = logging.getLogger(__name__)
 _ROUTER_TYPES = {"coordinator", "router"}
+_LQI_ENTITY_SUFFIXES = (
+    "_linkquality",
+    "_lqi",
+    "_active_power",
+    "_apparent_power",
+    "_reactive_power",
+    "_power",
+    "_current",
+    "_energy",
+    "_voltage",
+    "_switch",
+    "_outlet",
+)
+
+
+def z2m_topics(base_topic: str = DEFAULT_Z2M_BASE_TOPIC) -> tuple[str, str]:
+    """Return (request_topic, response_topic) for a Zigbee2MQTT base topic."""
+    clean = str(base_topic or DEFAULT_Z2M_BASE_TOPIC).strip().strip("/") or DEFAULT_Z2M_BASE_TOPIC
+    return (
+        f"{clean}/bridge/request/networkmap",
+        f"{clean}/bridge/response/networkmap",
+    )
 
 
 def _normalize_ieee(value: Any) -> str:
@@ -425,28 +461,377 @@ async def async_collect_z2m_topology(
             await _maybe_await(mqtt_client.unsubscribe(response_topic))
 
 
+def _clean_entity_device_name(entity_id: str) -> str:
+    raw = str(entity_id or "").strip()
+    object_id = raw.split(".", 1)[1] if "." in raw else raw
+    low_obj = object_id.lower()
+    for suffix in _LQI_ENTITY_SUFFIXES:
+        if lower_match := (low_obj.endswith(suffix) and len(object_id) > len(suffix)):
+            return object_id[: len(object_id) - len(suffix)]
+    return object_id
+
+
+def _device_name_from_hass(hass: Any, entity_id: str) -> str | None:
+    if hass is None or er is None or dr is None:
+        return None
+    try:
+        ent_reg = er.async_get(hass)
+        dev_reg = dr.async_get(hass)
+    except Exception:
+        return None
+    if ent_reg is None or dev_reg is None:
+        return None
+    entities = getattr(ent_reg, "entities", None)
+    entry = entities.get(entity_id) if isinstance(entities, Mapping) else None
+    if entry is None:
+        async_get_ent = getattr(ent_reg, "async_get", None)
+        if callable(async_get_ent):
+            entry = async_get_ent(entity_id)
+    if entry is None:
+        return None
+    device_id = getattr(entry, "device_id", None)
+    if not device_id:
+        return None
+    async_get_dev = getattr(dev_reg, "async_get", None)
+    device = (
+        async_get_dev(device_id)
+        if callable(async_get_dev)
+        else (getattr(dev_reg, "devices", {}) or {}).get(device_id)
+    )
+    if device is None:
+        return None
+    raw_name = getattr(device, "name_by_user", None) or getattr(device, "name", None)
+    cleaned = str(raw_name).strip() if raw_name is not None else ""
+    return cleaned or None
+
+
+def collect_z2m_linkquality_fallback(
+    hass: Any,
+    known_nodes: Iterable[Mapping[str, Any]] | None = None,
+) -> TopologySnapshot:
+    """Fallback LQI topology builder from HA Z2M entity linkquality states/attributes."""
+    states = getattr(hass, "states", None)
+    async_all = getattr(states, "async_all", None)
+    if not callable(async_all):
+        return TopologySnapshot(nodes={}, links=[], source="zigbee2mqtt")
+
+    try:
+        all_states = list(async_all() or ())
+    except Exception:
+        all_states = []
+
+    node_by_entity: dict[str, Mapping[str, Any]] = {}
+    node_by_lower_name: dict[str, Mapping[str, Any]] = {}
+    for node in known_nodes or ():
+        if not isinstance(node, Mapping):
+            continue
+        nid = str(node.get("id") or node.get("name") or "").strip()
+        if not nid:
+            continue
+        node_by_lower_name[nid.lower()] = node
+        if node.get("name"):
+            node_by_lower_name[str(node["name"]).strip().lower()] = node
+        if node.get("entity_id"):
+            node_by_entity[str(node["entity_id"]).strip().lower()] = node
+        for eid in node.get("entity_ids") or ():
+            if eid:
+                node_by_entity[str(eid).strip().lower()] = node
+
+    lqi_by_name: dict[str, int] = {}
+    for state_obj in all_states:
+        eid = str(getattr(state_obj, "entity_id", "") or "").strip()
+        if not eid or eid.startswith("binary_sensor."):
+            continue
+        attrs = getattr(state_obj, "attributes", None)
+        attrs_map: Mapping[str, Any] = attrs if isinstance(attrs, Mapping) else {}
+        low_eid = eid.lower()
+
+        is_lqi_sensor = (
+            low_eid.endswith("_linkquality")
+            or low_eid.endswith("_lqi")
+            or str(attrs_map.get("unit_of_measurement") or "").strip().lower() == "lqi"
+        )
+        matched_node = node_by_entity.get(low_eid)
+        device_name = (
+            str(matched_node["id"])
+            if matched_node is not None
+            else (_device_name_from_hass(hass, eid) or _clean_entity_device_name(eid))
+        )
+        if matched_node is None and device_name.lower() in node_by_lower_name:
+            matched_node = node_by_lower_name[device_name.lower()]
+            device_name = str(matched_node["id"])
+
+        lqi_val: int | None = None
+        if "linkquality" in attrs_map:
+            lqi_val = _valid_lqi(attrs_map.get("linkquality"))
+        elif is_lqi_sensor:
+            lqi_val = _valid_lqi(getattr(state_obj, "state", None))
+
+        if lqi_val is None:
+            continue
+        if matched_node is None and not (
+            eid.startswith(("switch.", "light."))
+            or low_eid.endswith(("_power", "_linkquality", "_lqi"))
+        ):
+            continue
+        if device_name and device_name not in lqi_by_name:
+            lqi_by_name[device_name] = lqi_val
+
+    if len(lqi_by_name) < 2:
+        return TopologySnapshot(nodes={}, links=[], source="zigbee2mqtt")
+
+    nodes: dict[str, ZigbeeNode] = {
+        name: ZigbeeNode(
+            ieee=name,
+            friendly_name=name,
+            device_type="Router",
+            power_source="Mains",
+            source="zigbee2mqtt",
+        )
+        for name in sorted(lqi_by_name)
+    }
+    links: list[ZigbeeLink] = []
+    ordered_names = sorted(lqi_by_name)
+    for idx, src_name in enumerate(ordered_names):
+        for dst_name in ordered_names[idx + 1 :]:
+            la = lqi_by_name[src_name]
+            lb = lqi_by_name[dst_name]
+            if la + lb <= 0:
+                pair_lqi = 0
+            else:
+                pair_lqi = max(1, min(255, int(round((2.0 * la * lb) / (la + lb)))))
+            links.append(ZigbeeLink(source_ieee=src_name, target_ieee=dst_name, lqi=pair_lqi))
+
+    return TopologySnapshot(nodes=nodes, links=links, source="zigbee2mqtt")
+
+
+def resolve_lqi_matrix_by_device_name(
+    snapshot: TopologySnapshot,
+    known_nodes: Iterable[Mapping[str, Any]] | None = None,
+    hass: Any = None,
+) -> dict[tuple[str, str], float]:
+    """Resolve IEEE/raw LQI matrix keys to clean HA device names when known."""
+    raw_matrix = snapshot.to_lqi_matrix()
+    if not raw_matrix:
+        return {}
+
+    name_by_ieee: dict[str, str] = {}
+    name_by_lower: dict[str, str] = {}
+
+    for node in known_nodes or ():
+        if not isinstance(node, Mapping):
+            continue
+        nid = str(node.get("id") or node.get("name") or "").strip()
+        if not nid:
+            continue
+        name_by_lower[nid.lower()] = nid
+        if node.get("name"):
+            name_by_lower[str(node["name"]).strip().lower()] = nid
+        ieee = _normalize_ieee(node.get("ieee"))
+        if ieee:
+            name_by_ieee[ieee] = nid
+
+    if hass is not None and dr is not None:
+        try:
+            dev_reg = dr.async_get(hass)
+        except Exception:
+            dev_reg = None
+        devices = getattr(dev_reg, "devices", None) if dev_reg is not None else None
+        if isinstance(devices, Mapping):
+            for dev in devices.values():
+                raw_name = getattr(dev, "name_by_user", None) or getattr(dev, "name", None)
+                clean_name = str(raw_name).strip() if raw_name is not None else ""
+                if not clean_name:
+                    continue
+                name_by_lower.setdefault(clean_name.lower(), clean_name)
+                for ident in getattr(dev, "identifiers", ()) or ():
+                    if isinstance(ident, (tuple, list)):
+                        for part in ident:
+                            norm = _normalize_ieee(part)
+                            if len(norm) >= 12 and all(c in "0123456789abcdef:" for c in norm):
+                                name_by_ieee.setdefault(norm, clean_name)
+
+    def _resolve_endpoint(ep_key: str) -> str:
+        norm_ep = _normalize_ieee(ep_key)
+        if norm_ep in name_by_ieee:
+            return name_by_ieee[norm_ep]
+        zb_node = snapshot.nodes.get(ep_key) or snapshot.nodes.get(norm_ep)
+        if zb_node is not None:
+            zb_ieee = _normalize_ieee(zb_node.ieee)
+            if zb_ieee in name_by_ieee:
+                return name_by_ieee[zb_ieee]
+            friendly = str(zb_node.friendly_name or "").strip()
+            if friendly.lower() in name_by_lower:
+                return name_by_lower[friendly.lower()]
+            if (
+                friendly
+                and (
+                    str(zb_node.source).startswith("zigbee2mqtt")
+                    or "zigbee2mqtt" in str(snapshot.source)
+                )
+            ):
+                return friendly
+        if ep_key.lower() in name_by_lower:
+            return name_by_lower[ep_key.lower()]
+        return ep_key
+
+    grouped: dict[tuple[str, str], list[float]] = {}
+    for (src, dst), val in raw_matrix.items():
+        name_a = _resolve_endpoint(src)
+        name_b = _resolve_endpoint(dst)
+        if not name_a or not name_b or name_a == name_b:
+            continue
+        pair = (name_a, name_b) if name_a < name_b else (name_b, name_a)
+        grouped.setdefault(pair, []).append(float(val))
+
+    return {pair: sum(vals) / len(vals) for pair, vals in grouped.items()}
+
+
 class ZigbeeTopologyCollector:
     """Coordinates throttled LQI topology collection across ZHA and Zigbee2MQTT."""
 
     def __init__(
         self,
         *,
+        hass: Any = None,
         zha_gateway: Any = None,
         mqtt_client: MqttClientProtocol | None = None,
+        z2m_base_topic: str = DEFAULT_Z2M_BASE_TOPIC,
         min_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        known_nodes_provider: Callable[[], Iterable[Mapping[str, Any]]] | None = None,
+        on_snapshot: Callable[[TopologySnapshot], Any] | None = None,
     ) -> None:
+        self._hass = hass
         self._zha_gateway = zha_gateway
         self._mqtt_client = mqtt_client
+        self._z2m_request_topic, self._z2m_response_topic = z2m_topics(z2m_base_topic)
         self._min_interval_seconds = max(0.0, float(min_interval_seconds))
         self._clock = clock
+        self._known_nodes_provider = known_nodes_provider
+        self._on_snapshot = on_snapshot
         self._last_collected_at: float | None = None
         self._last_snapshot: TopologySnapshot | None = None
+        self._z2m_async_snapshot: TopologySnapshot | None = None
+        self._mqtt_unsub: Callable[[], Any] | None = None
 
     @property
     def last_snapshot(self) -> TopologySnapshot | None:
         """Return the most recently collected snapshot, if any."""
         return self._last_snapshot
+
+    def _get_known_nodes(self) -> Iterable[Mapping[str, Any]]:
+        if callable(self._known_nodes_provider):
+            try:
+                return self._known_nodes_provider() or ()
+            except Exception:
+                return ()
+        return ()
+
+    def _handle_z2m_networkmap_message(self, message: Any) -> None:
+        payload = _extract_mqtt_payload(message)
+        snap = parse_z2m_networkmap(payload)
+        if not snap.nodes and not snap.links:
+            return
+        self._z2m_async_snapshot = snap
+        self._last_snapshot = snap
+        if callable(self._on_snapshot):
+            try:
+                res = self._on_snapshot(snap)
+                if inspect.isawaitable(res):
+                    try:
+                        asyncio.get_running_loop().create_task(res)
+                    except RuntimeError:
+                        pass
+            except Exception as err:  # pragma: no cover - callback isolation
+                _LOGGER.debug("Z2M snapshot callback failed: %s", err)
+
+    async def async_start(self) -> Callable[[], None]:
+        """Subscribe non-blockingly to Z2M bridge/response/networkmap via HA MQTT."""
+        if self._mqtt_unsub is not None:
+            return self.stop
+
+        if self._hass is not None:
+            sub_fn = None
+            if ha_mqtt is not None and callable(getattr(ha_mqtt, "async_subscribe", None)):
+                sub_fn = ha_mqtt.async_subscribe
+            if sub_fn is not None:
+                try:
+                    unsub = await sub_fn(
+                        self._hass,
+                        self._z2m_response_topic,
+                        self._handle_z2m_networkmap_message,
+                    )
+                    if callable(unsub):
+                        self._mqtt_unsub = unsub
+                        return self.stop
+                except Exception as err:
+                    _LOGGER.debug("HA MQTT subscribe failed: %s", err)
+
+            mqtt_data = (
+                self._hass.data.get("mqtt")
+                if isinstance(getattr(self._hass, "data", None), Mapping)
+                else None
+            )
+            data_sub = (
+                mqtt_data.get("async_subscribe")
+                if isinstance(mqtt_data, Mapping)
+                else getattr(mqtt_data, "async_subscribe", None)
+            )
+            if callable(data_sub):
+                try:
+                    unsub = await _maybe_await(
+                        data_sub(self._z2m_response_topic, self._handle_z2m_networkmap_message)
+                    )
+                    if callable(unsub):
+                        self._mqtt_unsub = unsub
+                        return self.stop
+                except Exception as err:
+                    _LOGGER.debug("MQTT data subscribe failed: %s", err)
+
+        return self.stop
+
+    def stop(self) -> None:
+        """Unsubscribe from Z2M MQTT response topic cleanly."""
+        if callable(self._mqtt_unsub):
+            try:
+                res = self._mqtt_unsub()
+                if inspect.isawaitable(res):
+                    try:
+                        asyncio.get_running_loop().create_task(res)
+                    except RuntimeError:
+                        pass
+            except Exception:
+                pass
+        self._mqtt_unsub = None
+
+    async def async_request_z2m_networkmap(self) -> bool:
+        """Publish a non-blocking networkmap request to Zigbee2MQTT via HA MQTT."""
+        if self._hass is None:
+            return False
+        payload = json.dumps({"type": "raw", "routes": False})
+        if ha_mqtt is not None and callable(getattr(ha_mqtt, "async_publish", None)):
+            try:
+                await ha_mqtt.async_publish(self._hass, self._z2m_request_topic, payload)
+                return True
+            except Exception as err:
+                _LOGGER.debug("HA MQTT async_publish failed: %s", err)
+
+        services = getattr(self._hass, "services", None)
+        async_call = getattr(services, "async_call", None)
+        if callable(async_call):
+            try:
+                await _maybe_await(
+                    async_call(
+                        "mqtt",
+                        "publish",
+                        {"topic": self._z2m_request_topic, "payload": payload},
+                    )
+                )
+                return True
+            except Exception as err:
+                _LOGGER.debug("HA mqtt.publish service call failed: %s", err)
+        return False
 
     async def async_collect(self, *, force: bool = False) -> TopologySnapshot:
         """Collect topology from configured backends while respecting throttling."""
@@ -470,10 +855,31 @@ class ZigbeeTopologyCollector:
             sources.append("zha")
 
         if self._mqtt_client is not None:
-            z2m_snap = await async_collect_z2m_topology(self._mqtt_client)
+            z2m_snap = await async_collect_z2m_topology(
+                self._mqtt_client,
+                request_topic=self._z2m_request_topic,
+                response_topic=self._z2m_response_topic,
+            )
             nodes.update(z2m_snap.nodes)
             links.extend(z2m_snap.links)
             sources.append("zigbee2mqtt")
+        elif self._hass is not None:
+            await self.async_request_z2m_networkmap()
+            if self._z2m_async_snapshot is not None and (
+                self._z2m_async_snapshot.nodes or self._z2m_async_snapshot.links
+            ):
+                nodes.update(self._z2m_async_snapshot.nodes)
+                links.extend(self._z2m_async_snapshot.links)
+                sources.append("zigbee2mqtt")
+            else:
+                fb_snap = collect_z2m_linkquality_fallback(
+                    self._hass,
+                    known_nodes=self._get_known_nodes(),
+                )
+                if fb_snap.nodes or fb_snap.links:
+                    nodes.update(fb_snap.nodes)
+                    links.extend(fb_snap.links)
+                    sources.append("zigbee2mqtt")
 
         snapshot = TopologySnapshot(
             nodes=nodes,

@@ -73,6 +73,8 @@ if vol is not None:
         vol.Optional("node_floor_overrides"): dict,
         vol.Optional("floors"): list,
         vol.Optional("stairs"): list,
+        vol.Optional("room_layouts"): dict,
+        vol.Optional("node_positions"): dict,
     }
 else:
     _SUBSCRIBE_SCHEMA = {"type": WS_TYPE_SUBSCRIBE_MAP}
@@ -141,6 +143,8 @@ async def ws_save_layout(
             "node_floor_overrides",
             "floors",
             "stairs",
+            "room_layouts",
+            "node_positions",
         )
         if key in msg
     }
