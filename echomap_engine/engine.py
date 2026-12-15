@@ -1,4 +1,4 @@
-"""EchoMap Engine entrypoint (Phase 1 + Phase 2 map solver & walk-through)."""
+"""EchoMap Engine entrypoint (Phase 1 + Phase 2 + Phase 3 tracking)."""
 
 from __future__ import annotations
 
@@ -6,14 +6,17 @@ import asyncio
 import json
 import logging
 import signal
+import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 try:
     from .map_solver import RadioPropagationModel, build_spatial_map
+    from .particle_tracker import DoorEvent, ParticleTracker, PlugState, RadioLink
     from .walkthrough import WalkthroughSession
 except ImportError:
     from map_solver import RadioPropagationModel, build_spatial_map
+    from particle_tracker import DoorEvent, ParticleTracker, PlugState, RadioLink
     from walkthrough import WalkthroughSession
 
 OPTIONS_PATH = Path("/data/options.json")
@@ -64,6 +67,77 @@ def compute_map_snapshot(
     if walkthrough is not None:
         snapshot["rooms"] = walkthrough.to_room_dicts()
     return snapshot
+
+
+def step_tracking(
+    tracker: ParticleTracker | None = None,
+    *,
+    map_snapshot: Mapping[str, Any] | None = None,
+    bounds: Mapping[str, Any] | None = None,
+    rooms: Sequence[Mapping[str, Any]] | None = None,
+    inferred_walls: Sequence[Any] | None = None,
+    node_positions: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    radio_links: Sequence[Any] | None = None,
+    csi_links: Mapping[tuple[str, str], float] | None = None,
+    zigbee_links: Mapping[tuple[str, str], float] | None = None,
+    radio_observations: Mapping[str, Any] | None = None,
+    door_events: Sequence[Any] | None = None,
+    power_plugs: Sequence[Any] | None = None,
+    breathing_by_area: Mapping[str, float] | None = None,
+    timestamp: float | None = None,
+) -> dict[str, Any]:
+    """Run one particle-filter tracking step and return the full map snapshot."""
+    active_tracker = tracker if tracker is not None else ParticleTracker()
+    snapshot_map = map_snapshot or {}
+
+    raw_bounds = bounds if bounds is not None else snapshot_map.get("bounds") or {}
+    normalized_bounds = {
+        "width_m": round(float(raw_bounds.get("width_m", 0.0) or 0.0), 3),
+        "height_m": round(float(raw_bounds.get("height_m", 0.0) or 0.0), 3),
+    }
+
+    raw_rooms = rooms if rooms is not None else snapshot_map.get("rooms") or []
+    normalized_rooms = [dict(room) for room in raw_rooms]
+
+    raw_walls = (
+        inferred_walls
+        if inferred_walls is not None
+        else snapshot_map.get("inferred_walls") or []
+    )
+    normalized_walls = [
+        wall.to_dict() if hasattr(wall, "to_dict") else dict(wall)
+        for wall in raw_walls
+    ]
+
+    resolved_nodes = (
+        node_positions
+        if node_positions is not None
+        else snapshot_map.get("nodes")
+    )
+    resolved_ts = float(time.time() if timestamp is None else timestamp)
+
+    targets = active_tracker.step(
+        bounds=normalized_bounds,
+        rooms=normalized_rooms,
+        inferred_walls=normalized_walls,
+        node_positions=resolved_nodes,
+        radio_links=radio_links,
+        csi_links=csi_links,
+        zigbee_links=zigbee_links,
+        radio_observations=radio_observations,
+        door_events=door_events,
+        power_plugs=power_plugs,
+        breathing_by_area=breathing_by_area,
+        timestamp=resolved_ts,
+    )
+
+    return {
+        "timestamp": resolved_ts,
+        "bounds": normalized_bounds,
+        "rooms": normalized_rooms,
+        "inferred_walls": normalized_walls,
+        "targets": targets,
+    }
 
 
 async def run_engine() -> None:
