@@ -35,5 +35,12 @@
     "error": {
       "invalid_poll_interval": "Refresh interval must be between 0.02 and 5.0 seconds."
     }
+  },
+  "entity": {
+    "button": {
+      "calibrate": {
+        "name": "Recalibrate RF map"
+      }
+    }
   }
 }

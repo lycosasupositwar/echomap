@@ -7,10 +7,12 @@ import json
 import logging
 import math
 from pathlib import Path
+import time
 from typing import Any, Awaitable, Callable, Mapping
 from urllib import error as urllib_error, request as urllib_request
 
 from .const import (
+    DEFAULT_AUTO_CALIBRATION_COOLDOWN_SECONDS,
     DEFAULT_ENGINE_URL,
     DEFAULT_POLL_INTERVAL_SECONDS,
     EVENT_ZONE_CROSSED,
@@ -96,6 +98,7 @@ class EchoMapHub:
         *,
         engine_url: str = DEFAULT_ENGINE_URL,
         poll_interval_s: float = DEFAULT_POLL_INTERVAL_SECONDS,
+        auto_calibration_cooldown_s: float = DEFAULT_AUTO_CALIBRATION_COOLDOWN_SECONDS,
         layout_storage_path: Path | None = None,
         http_get: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
         http_post: Callable[[str, Mapping[str, Any]], Awaitable[dict[str, Any]]]
@@ -104,6 +107,7 @@ class EchoMapHub:
         self._hass = hass
         self._engine_url = str(engine_url).rstrip("/")
         self._poll_interval_s = max(0.02, min(0.5, float(poll_interval_s)))
+        self._auto_calibration_cooldown_s = max(0.0, float(auto_calibration_cooldown_s))
         self._storage_path = (
             Path(layout_storage_path)
             if layout_storage_path is not None
@@ -117,6 +121,10 @@ class EchoMapHub:
         self._latest_snapshot: dict[str, Any] | None = None
         self._target_areas: dict[str, str | None] = {}
         self._layout_overrides: dict[str, Any] = self._load_local_layout()
+        self._last_calibration_ts: float | None = None
+        self._last_auto_calibration_ts: float | None = None
+        self._person_states: dict[str, str] = {}
+        self._person_listener_unsub: Callable[[], None] | None = None
 
     @property
     def engine_url(self) -> str:
@@ -288,10 +296,116 @@ class EchoMapHub:
             "layout": sanitized,
         }
 
+    @property
+    def last_calibration_ts(self) -> float | None:
+        """Return timestamp of the last calibration request."""
+        return self._last_calibration_ts
+
+    async def async_calibrate(self, *, reason: str = "manual") -> dict[str, Any]:
+        """Trigger engine baseline calibration via POST /calibrate."""
+        resp = await self._http_post(
+            f"{self._engine_url}/calibrate",
+            {"reason": str(reason or "manual")},
+        )
+        raw_ts = resp.get("timestamp")
+        try:
+            self._last_calibration_ts = float(raw_ts) if raw_ts is not None else round(time.time(), 3)
+        except (TypeError, ValueError):
+            self._last_calibration_ts = round(time.time(), 3)
+        return dict(resp)
+
+    async def async_handle_person_state_change(
+        self,
+        entity_id: str,
+        new_state: str,
+        *,
+        all_person_states: Mapping[str, str] | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Trigger silent recalibration when all person.* entities are not_home."""
+        eid = str(entity_id or "").strip().lower()
+        if not eid.startswith("person."):
+            return False
+
+        if all_person_states is not None:
+            for p_id, p_state in all_person_states.items():
+                norm_id = str(p_id).strip().lower()
+                if norm_id.startswith("person."):
+                    self._person_states[norm_id] = str(p_state or "").strip().lower()
+        else:
+            states_mgr = getattr(self._hass, "states", None)
+            async_all = getattr(states_mgr, "async_all", None)
+            if callable(async_all):
+                try:
+                    for state_obj in async_all("person"):
+                        p_id = str(getattr(state_obj, "entity_id", "")).strip().lower()
+                        if p_id.startswith("person."):
+                            self._person_states[p_id] = (
+                                str(getattr(state_obj, "state", "") or "").strip().lower()
+                            )
+                except Exception:  # pragma: no cover - defensive HA guard
+                    pass
+
+        self._person_states[eid] = str(new_state or "").strip().lower()
+        if not self._person_states or not all(
+            st == "not_home" for st in self._person_states.values()
+        ):
+            return False
+
+        ts = float(time.time() if now is None else now)
+        if (
+            self._last_auto_calibration_ts is not None
+            and (ts - self._last_auto_calibration_ts) < self._auto_calibration_cooldown_s
+        ):
+            return False
+
+        self._last_auto_calibration_ts = ts
+        try:
+            await self.async_calibrate(reason="all_persons_away")
+        except Exception as err:
+            _LOGGER.warning("Silent auto-calibration failed: %s", err)
+        return True
+
+    def attach_person_away_listener(self) -> Callable[[], None]:
+        """Listen to Home Assistant state_changed events for person.* entities."""
+        bus = getattr(self._hass, "bus", None)
+        async_listen = getattr(bus, "async_listen", None)
+        if not callable(async_listen):
+            return lambda: None
+
+        def _on_state_changed(event: Any) -> None:
+            data = getattr(event, "data", None)
+            if not isinstance(data, Mapping):
+                return
+            entity_id = str(data.get("entity_id") or "")
+            if not entity_id.lower().startswith("person."):
+                return
+            new_state_obj = data.get("new_state")
+            state_val = getattr(new_state_obj, "state", new_state_obj)
+            if state_val is None:
+                return
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(
+                    self.async_handle_person_state_change(entity_id, str(state_val))
+                )
+            except RuntimeError:  # pragma: no cover
+                pass
+
+        unsub = async_listen("state_changed", _on_state_changed)
+        self._person_listener_unsub = unsub if callable(unsub) else None
+        return unsub if callable(unsub) else (lambda: None)
+
     async def async_stop(self, *_args: Any) -> None:
         """Stop background polling and clear active subscribers."""
         self._subscribers.clear()
         self._target_areas.clear()
+        if callable(self._person_listener_unsub):
+            try:
+                self._person_listener_unsub()
+            except Exception:  # pragma: no cover
+                pass
+            self._person_listener_unsub = None
         if self._poll_task is not None:
             self._poll_task.cancel()
             try:

@@ -100,25 +100,32 @@ def apply_layout_overrides(
 
 
 class EchoMapEngineServer:
-    """Asyncio HTTP/1.1 server exposing /health, /snapshot, and /layout."""
+    """Asyncio HTTP/1.1 server exposing /health, /snapshot, /layout, and /calibrate."""
 
     def __init__(
         self,
         *,
-        host: str = "127.0.0.1",
+        host: str = "0.0.0.0",
         port: int = 8765,
         snapshot_provider: Callable[[], dict[str, Any]] | None = None,
         layout_path: Path = DEFAULT_LAYOUT_OVERRIDES_PATH,
         on_layout_saved: Callable[[dict[str, Any]], None] | None = None,
+        on_calibrate: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     ) -> None:
         self._host = str(host)
         self._port = int(port)
         self._snapshot_provider = snapshot_provider
         self._layout_path = Path(layout_path)
         self._on_layout_saved = on_layout_saved
+        self._on_calibrate = on_calibrate
         self._layout_overrides: dict[str, Any] = load_layout_overrides(self._layout_path)
         self._latest_snapshot: dict[str, Any] | None = None
         self._server: asyncio.AbstractServer | None = None
+
+    @property
+    def host(self) -> str:
+        """Return the configured bind host address."""
+        return self._host
 
     @property
     def bound_port(self) -> int:
@@ -279,6 +286,32 @@ class EchoMapEngineServer:
                 200,
                 {"status": "saved", "layout": saved},
             )
+            return
+
+        if path == "/calibrate":
+            if method != "POST":
+                await self._send_json(writer, 405, {"error": "method_not_allowed"})
+                return
+            try:
+                payload = json.loads(body_bytes.decode("utf-8") if body_bytes else "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                await self._send_json(writer, 400, {"error": "invalid_json"})
+                return
+            if not isinstance(payload, Mapping):
+                await self._send_json(writer, 400, {"error": "json_object_required"})
+                return
+
+            if self._on_calibrate is not None:
+                result = dict(self._on_calibrate(payload))
+                result.setdefault("status", "calibrated")
+                result.setdefault("timestamp", round(time.time(), 3))
+            else:
+                result = {
+                    "status": "calibrated",
+                    "reason": str(payload.get("reason", "manual")),
+                    "timestamp": round(time.time(), 3),
+                }
+            await self._send_json(writer, 200, result)
             return
 
         await self._send_json(writer, 404, {"error": "not_found"})

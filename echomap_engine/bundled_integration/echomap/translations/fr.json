@@ -35,5 +35,12 @@
     "error": {
       "invalid_poll_interval": "L'intervalle de rafraîchissement doit être compris entre 0.02 et 5.0 secondes."
     }
+  },
+  "entity": {
+    "button": {
+      "calibrate": {
+        "name": "Recalibrer la carte RF"
+      }
+    }
   }
 }

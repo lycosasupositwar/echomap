@@ -11,8 +11,9 @@ FRONTEND_CARD_URL = f"{FRONTEND_URL_BASE}/{FRONTEND_CARD_FILENAME}"
 DEFAULT_LQI_POLL_INTERVAL = 900
 DEFAULT_ENGINE_URL = "http://127.0.0.1:8765"
 DEFAULT_POLL_INTERVAL_SECONDS = 0.25
+DEFAULT_AUTO_CALIBRATION_COOLDOWN_SECONDS = 3600.0
 
-PLATFORMS: tuple[str, ...] = ("device_tracker", "binary_sensor")
+PLATFORMS: tuple[str, ...] = ("device_tracker", "binary_sensor", "button")
 
 CONF_CSI_SENSORS = "csi_sensors"
 CONF_DETERMINISTIC_ENTITIES = "deterministic_entities"

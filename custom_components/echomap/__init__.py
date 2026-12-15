@@ -175,6 +175,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         unsubs.append(det_unsub)
 
+    person_unsub = hub.attach_person_away_listener()
+    if callable(person_unsub):
+        unsubs.append(person_unsub)
+
     bus = getattr(hass, "bus", None)
     if bus is not None and hasattr(bus, "async_listen_once"):
         stop_unsub = bus.async_listen_once("homeassistant_stop", hub.async_stop)

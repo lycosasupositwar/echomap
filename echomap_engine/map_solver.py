@@ -91,12 +91,61 @@ def _collect_node_ids(
     return sorted(nodes)
 
 
+def align_positions_procrustes(
+    positions: Mapping[str, tuple[float, float]],
+    reference_positions: Mapping[str, tuple[float, float]] | None,
+    *,
+    allow_reflection: bool = True,
+) -> dict[str, tuple[float, float]]:
+    """Align 2D node positions onto previous reference coordinates via Procrustes."""
+    if not positions or not reference_positions:
+        return dict(positions)
+
+    common = sorted(nid for nid in positions if nid in reference_positions)
+    if len(common) < 2:
+        return dict(positions)
+
+    p_common = np.array([positions[nid] for nid in common], dtype=np.float64)
+    q_common = np.array([reference_positions[nid] for nid in common], dtype=np.float64)
+
+    p_mean = p_common.mean(axis=0)
+    q_mean = q_common.mean(axis=0)
+    p_centered = p_common - p_mean
+    q_centered = q_common - q_mean
+
+    if float(np.linalg.norm(p_centered)) < 1e-12 or float(np.linalg.norm(q_centered)) < 1e-12:
+        return dict(positions)
+
+    cov = p_centered.T @ q_centered
+    u_mat, _, vt_mat = np.linalg.svd(cov)
+    rot = u_mat @ vt_mat
+    if not allow_reflection and float(np.linalg.det(rot)) < 0.0:
+        u_adj = u_mat.copy()
+        u_adj[:, -1] *= -1.0
+        rot = u_adj @ vt_mat
+
+    ordered_ids = sorted(positions.keys())
+    all_pts = np.array([positions[nid] for nid in ordered_ids], dtype=np.float64)
+    aligned = (all_pts - p_mean) @ rot + q_mean
+
+    min_vals = aligned.min(axis=0)
+    if np.any(min_vals < -1e-9):
+        aligned = aligned - np.minimum(min_vals, 0.0)
+    aligned = np.where(np.abs(aligned) < 1e-12, 0.0, aligned)
+
+    return {
+        nid: (float(aligned[idx, 0]), float(aligned[idx, 1]))
+        for idx, nid in enumerate(ordered_ids)
+    }
+
+
 def solve_node_positions(
     ftm_distances: Mapping[tuple[str, str], float] | None = None,
     lqi_matrix: Mapping[tuple[str, str], float] | None = None,
     *,
     node_ids: Iterable[str] | None = None,
     model: RadioPropagationModel | None = None,
+    previous_positions: Mapping[str, tuple[float, float]] | None = None,
 ) -> dict[str, tuple[float, float]]:
     """Compute 2D (x, y) coordinates of fixed nodes using classical MDS.
 
@@ -175,10 +224,13 @@ def solve_node_positions(
     coords = coords - coords.min(axis=0)
     coords = np.where(np.abs(coords) < 1e-12, 0.0, coords)
 
-    return {
+    positions = {
         nid: (float(coords[idx, 0]), float(coords[idx, 1]))
         for idx, nid in enumerate(nodes)
     }
+    if previous_positions is not None:
+        positions = align_positions_procrustes(positions, previous_positions)
+    return positions
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,6 +337,7 @@ def build_spatial_map(
     *,
     node_ids: Iterable[str] | None = None,
     model: RadioPropagationModel | None = None,
+    previous_positions: Mapping[str, tuple[float, float]] | None = None,
     max_wall_pair_distance_m: float = 6.0,
     partition_threshold_db: float = 6.0,
     load_bearing_threshold_db: float = 12.0,
@@ -296,6 +349,7 @@ def build_spatial_map(
         lqi_matrix=lqi_matrix,
         node_ids=node_ids,
         model=radio_model,
+        previous_positions=previous_positions,
     )
     walls = infer_walls(
         positions,

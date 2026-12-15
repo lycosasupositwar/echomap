@@ -12,11 +12,13 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 try:
+    from .calibration import CalibrationManager
     from .map_solver import RadioPropagationModel, build_spatial_map
     from .particle_tracker import DoorEvent, ParticleTracker, PlugState, RadioLink
     from .server import DEFAULT_LAYOUT_OVERRIDES_PATH, EchoMapEngineServer
     from .walkthrough import WalkthroughSession
 except ImportError:
+    from calibration import CalibrationManager
     from map_solver import RadioPropagationModel, build_spatial_map
     from particle_tracker import DoorEvent, ParticleTracker, PlugState, RadioLink
     from server import DEFAULT_LAYOUT_OVERRIDES_PATH, EchoMapEngineServer
@@ -62,12 +64,14 @@ def compute_map_snapshot(
     *,
     model: RadioPropagationModel | None = None,
     walkthrough: WalkthroughSession | None = None,
+    previous_positions: Mapping[str, tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
     """Compute a 2D spatial map dictionary from FTM distances, LQI, and rooms."""
     snapshot = build_spatial_map(
         ftm_distances=ftm_distances,
         lqi_matrix=lqi_matrix,
         model=model,
+        previous_positions=previous_positions,
     ).to_dict()
     if walkthrough is not None:
         snapshot["rooms"] = walkthrough.to_room_dicts()
@@ -248,11 +252,15 @@ async def run_engine(
     demo_mode = bool(options.get("demo_mode", True))
     port = int(options.get("port", 8765))
 
+    calibration_manager = CalibrationManager()
     simulator = DemoScenarioSimulator() if demo_mode else None
     server = EchoMapEngineServer(
         host="0.0.0.0",
         port=port,
         layout_path=layout_path,
+        on_calibrate=lambda payload: calibration_manager.calibrate(
+            reason=str(payload.get("reason", "manual"))
+        ),
     )
     if simulator is not None:
         server.update_snapshot(simulator.next_snapshot())

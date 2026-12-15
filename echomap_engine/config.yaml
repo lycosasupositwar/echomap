@@ -8,6 +8,10 @@ arch:
   - amd64
 init: false
 homeassistant_api: true
+ports:
+  8765/tcp: 8765
+ports_description:
+  8765/tcp: EchoMap Engine HTTP API
 map:
   - config:rw
 options:
