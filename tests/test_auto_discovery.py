@@ -991,3 +991,297 @@ def test_diagnostic_entities_and_engine_connectivity(
         await hub.async_stop()
 
     asyncio.run(_run())
+
+
+def test_nspanel_and_diagnostic_entities_filtered_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _run() -> None:
+        area_reg = _FakeAreaRegistry([("salon", "Salon"), ("entree", "Entrée")])
+        device_reg = types.SimpleNamespace(
+            devices={
+                "dev_nspanel": types.SimpleNamespace(
+                    id="dev_nspanel",
+                    name="NSPanel Entree",
+                    name_by_user=None,
+                    area_id="entree",
+                    floor_id=None,
+                ),
+                "dev_tele": types.SimpleNamespace(
+                    id="dev_tele",
+                    name="Prise_télé",
+                    name_by_user=None,
+                    area_id="salon",
+                    floor_id=None,
+                ),
+                "dev_radiateur": types.SimpleNamespace(
+                    id="dev_radiateur",
+                    name="Radiateur Salon",
+                    name_by_user=None,
+                    area_id="salon",
+                    floor_id=None,
+                ),
+            },
+            async_get=lambda did: device_reg.devices.get(did),
+        )
+        entity_entries = [
+            # Real NSPanel ESPHome entities that MUST be ignored
+            types.SimpleNamespace(
+                entity_id="sensor.nspanel_blueprint",
+                platform="esphome",
+                area_id="entree",
+                device_id="dev_nspanel",
+                device_class=None,
+                original_device_class=None,
+                entity_category=None,
+                original_name="NSPanel Blueprint",
+                unique_id="ns_bp",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="sensor.nspanel_current_page",
+                platform="esphome",
+                area_id="entree",
+                device_id="dev_nspanel",
+                device_class=None,
+                original_device_class=None,
+                entity_category=None,
+                original_name="NSPanel Current Page",
+                unique_id="ns_page",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="sensor.nspanel_display_mode",
+                platform="esphome",
+                area_id="entree",
+                device_id="dev_nspanel",
+                device_class="enum",
+                original_device_class=None,
+                entity_category=None,
+                original_name="NSPanel Display Mode",
+                unique_id="ns_mode",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="sensor.nspanel_display_current_brightness",
+                platform="esphome",
+                area_id="entree",
+                device_id="dev_nspanel",
+                device_class=None,
+                original_device_class=None,
+                entity_category=None,
+                original_name="NSPanel Display Brightness",
+                unique_id="ns_bright",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="sensor.nspanel_rssi",
+                platform="esphome",
+                area_id="entree",
+                device_id="dev_nspanel",
+                device_class="signal_strength",
+                original_device_class=None,
+                entity_category="diagnostic",
+                original_name="NSPanel RSSI",
+                unique_id="ns_rssi",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="sensor.nspanel_temperature",
+                platform="esphome",
+                area_id="entree",
+                device_id="dev_nspanel",
+                device_class="temperature",
+                original_device_class=None,
+                entity_category=None,
+                original_name="NSPanel Temperature",
+                unique_id="ns_temp",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="sensor.nspanel_version_esphome",
+                platform="esphome",
+                area_id="entree",
+                device_id="dev_nspanel",
+                device_class=None,
+                original_device_class=None,
+                entity_category="diagnostic",
+                original_name="NSPanel Version ESPHome",
+                unique_id="ns_ver",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="binary_sensor.nspanel_nextion_display",
+                platform="esphome",
+                area_id="entree",
+                device_id="dev_nspanel",
+                device_class="connectivity",
+                original_device_class=None,
+                entity_category="diagnostic",
+                original_name="NSPanel Nextion Display",
+                unique_id="ns_nextion",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="binary_sensor.nspanel_left_button",
+                platform="esphome",
+                area_id="entree",
+                device_id="dev_nspanel",
+                device_class=None,
+                original_device_class=None,
+                entity_category=None,
+                original_name="NSPanel Left Button",
+                unique_id="ns_btn",
+                disabled_by=None,
+            ),
+            # Other non-EchoMap sensors (diagnostic CSI-like name, battery, radiator energy)
+            types.SimpleNamespace(
+                entity_id="sensor.esp_diagnostic_csi_debug",
+                platform="esphome",
+                area_id="salon",
+                device_id=None,
+                device_class=None,
+                original_device_class=None,
+                entity_category="diagnostic",
+                original_name="CSI Debug",
+                unique_id="csi_diag",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="sensor.porte_entree_battery",
+                platform="zha",
+                area_id="entree",
+                device_id=None,
+                device_class="battery",
+                original_device_class=None,
+                entity_category="diagnostic",
+                original_name="Batterie",
+                unique_id="bat_1",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="sensor.radiateur_salon_energy",
+                platform="zha",
+                area_id="salon",
+                device_id="dev_radiateur",
+                device_class="energy",
+                original_device_class=None,
+                entity_category=None,
+                original_name="Radiateur Energy",
+                unique_id="rad_energy",
+                disabled_by=None,
+            ),
+            # Valid EchoMap entities that MUST be discovered
+            types.SimpleNamespace(
+                entity_id="sensor.esp32_salon_csi_variance",
+                platform="esphome",
+                area_id="salon",
+                device_id=None,
+                device_class=None,
+                original_device_class=None,
+                entity_category=None,
+                original_name="Salon CSI Variance",
+                unique_id="esp_salon_csi",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="sensor.prise_tele_power",
+                platform="mqtt",
+                area_id=None,
+                device_id="dev_tele",
+                device_class="power",
+                original_device_class=None,
+                entity_category=None,
+                original_name="Prise télé Power",
+                unique_id="tele_power",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="binary_sensor.capteur_porte_entree_contact",
+                platform="zha",
+                area_id="entree",
+                device_id=None,
+                device_class="door",
+                original_device_class=None,
+                entity_category=None,
+                original_name="Porte Entrée",
+                unique_id="door_entree",
+                disabled_by=None,
+            ),
+        ]
+        entity_reg = _FakeEntityRegistry(entity_entries)
+
+        monkeypatch.setattr(discovery, "ar", types.SimpleNamespace(async_get=lambda _h: area_reg))
+        monkeypatch.setattr(discovery, "dr", types.SimpleNamespace(async_get=lambda _h: device_reg))
+        monkeypatch.setattr(discovery, "er", types.SimpleNamespace(async_get=lambda _h: entity_reg))
+        monkeypatch.setattr(discovery, "fr", None)
+
+        states = _FakeStatesManager(
+            [
+                _FakeState("sensor.nspanel_blueprint", "4.3.7"),
+                _FakeState("sensor.nspanel_display_mode", "screensaver"),
+                _FakeState("sensor.nspanel_current_page", "home"),
+                _FakeState("sensor.nspanel_rssi", "-55"),
+                _FakeState("sensor.esp32_salon_csi_variance", "0.28"),
+                _FakeState("sensor.prise_tele_power", "42.5"),
+                _FakeState("binary_sensor.capteur_porte_entree_contact", "off"),
+            ]
+        )
+        hass = types.SimpleNamespace(
+            data={},
+            states=states,
+            config=types.SimpleNamespace(path=lambda *parts: ""),
+        )
+
+        discovered = await async_discover_ha_context(hass)
+        assert [s["entity_id"] for s in discovered["csi_sensors"]] == [
+            "sensor.esp32_salon_csi_variance"
+        ]
+        assert [s["entity_id"] for s in discovered["power_sensors"]] == [
+            "sensor.prise_tele_power"
+        ]
+        assert [s["entity_id"] for s in discovered["door_sensors"]] == [
+            "binary_sensor.capteur_porte_entree_contact"
+        ]
+        node_ids = [n["id"] for n in discovered["nodes"]]
+        assert node_ids == ["Prise_télé", "sensor.esp32_salon_csi_variance"]
+        assert not any("nspanel" in nid.lower() for nid in node_ids)
+        assert not any("radiateur" in nid.lower() for nid in node_ids)
+        assert not any("battery" in nid.lower() for nid in node_ids)
+
+        # Verify hub ignores non-numeric values ("screensaver", "4.3.7", "", "unknown", "unavailable")
+        posted: list[dict[str, Any]] = []
+
+        async def _fake_post(_url: str, payload: dict[str, Any]) -> dict[str, Any]:
+            posted.append(dict(payload))
+            return {"status": "ingested"}
+
+        hub = EchoMapHub(
+            hass,
+            engine_url="http://127.0.0.1:8765",
+            layout_storage_path=tmp_path / "layout.json",
+            http_post=_fake_post,
+        )
+        await hub.async_refresh_discovery(auto_discover=True, push_to_engine=False)
+
+        for bad_val in ("", "unknown", "unavailable", "screensaver", "4.3.7"):
+            states.add(_FakeState("sensor.esp32_salon_csi_variance", bad_val))
+            states.add(_FakeState("sensor.prise_tele_power", bad_val))
+            ctx_payload = hub.build_context_ingest_payload()
+            assert "csi_samples" not in ctx_payload
+            assert "plug_states" not in ctx_payload
+
+            res = await hub.async_push_ingest(
+                {
+                    "csi_samples": {"sensor.esp32_salon_csi_variance": bad_val},
+                    "plug_states": [
+                        {"entity_id": "sensor.prise_tele_power", "area_id": "salon", "power_w": bad_val}
+                    ],
+                }
+            )
+            assert res is None
+            assert posted == []
+
+        await hub.async_stop()
+
+    asyncio.run(_run())
