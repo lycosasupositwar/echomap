@@ -1,0 +1,21 @@
+name: EchoMap Engine
+version: "0.1.0"
+slug: echomap_engine
+description: Spatial RF mapping engine and automatic integration installer for EchoMap
+url: https://github.com/echomap/echomap
+arch:
+  - aarch64
+  - amd64
+  - armhf
+  - armv7
+  - i386
+init: false
+homeassistant_api: true
+map:
+  - config:rw
+options:
+  log_level: info
+  lqi_poll_interval_seconds: 900
+schema:
+  log_level: list(debug|info|warning|error)
+  lqi_poll_interval_seconds: int(60,86400)
