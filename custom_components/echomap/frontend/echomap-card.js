@@ -287,6 +287,18 @@ const CARD_STYLES = `
     stroke-linecap: round;
     fill: none;
   }
+  .detection-link {
+    stroke: var(--echomap-accent);
+    stroke-width: 0.04;
+    stroke-dasharray: 0.14 0.1;
+    stroke-opacity: 0.5;
+    fill: none;
+    pointer-events: none;
+  }
+  .detection-link.primary {
+    stroke-width: 0.055;
+    stroke-opacity: 0.78;
+  }
   .target-group {
     transition: transform 0.24s linear;
   }
@@ -327,6 +339,13 @@ const CARD_STYLES = `
     fill: var(--primary-text-color, #111827);
     font-size: 0.24px;
     font-weight: 700;
+    text-anchor: middle;
+    pointer-events: none;
+  }
+  .target-sensors-label {
+    fill: var(--secondary-text-color, #6b7280);
+    font-size: 0.17px;
+    font-weight: 500;
     text-anchor: middle;
     pointer-events: none;
   }
@@ -732,6 +751,7 @@ class EchoMapCard extends HTMLElement {
       rooms: _svgEl("g", { class: "layer-rooms" }),
       walls: _svgEl("g", { class: "layer-walls" }),
       stairs: _svgEl("g", { class: "layer-stairs" }),
+      detections: _svgEl("g", { class: "layer-detections" }),
       nodes: _svgEl("g", { class: "layer-nodes" }),
       trails: _svgEl("g", { class: "layer-trails" }),
       targets: _svgEl("g", { class: "layer-targets" }),
@@ -1192,6 +1212,7 @@ class EchoMapCard extends HTMLElement {
       this._draftStairs[index].y = coords[1];
     }
     this._renderWallsStairsAndNodes();
+    this._renderTargets((this._snapshot && this._snapshot.targets) || []);
     this._renderEditHandles();
   }
 
@@ -1592,7 +1613,42 @@ class EchoMapCard extends HTMLElement {
     }
   }
 
+  _getTargetSensors(target) {
+    const sensors = [];
+    const seen = new Set();
+    const pushSensor = (raw) => {
+      const sid = raw !== undefined && raw !== null ? String(raw).trim() : "";
+      if (sid && !seen.has(sid)) {
+        seen.add(sid);
+        sensors.push(sid);
+      }
+    };
+    if (target && target.primary_sensor) {
+      pushSensor(target.primary_sensor);
+    }
+    if (target && Array.isArray(target.detected_by)) {
+      for (const item of target.detected_by) {
+        pushSensor(item);
+      }
+    }
+    return sensors;
+  }
+
+  _formatSensorSummary(sensors) {
+    if (!Array.isArray(sensors) || sensors.length === 0) {
+      return "";
+    }
+    if (sensors.length <= 2) {
+      return sensors.join(", ");
+    }
+    return `${sensors.slice(0, 2).join(", ")} +${sensors.length - 2}`;
+  }
+
   _renderTargets(targets) {
+    const detectionsLayer = this._layers.detections;
+    if (detectionsLayer) {
+      detectionsLayer.replaceChildren();
+    }
     const trailsLayer = this._layers.trails;
     trailsLayer.replaceChildren();
     const targetsLayer = this._layers.targets;
@@ -1600,6 +1656,34 @@ class EchoMapCard extends HTMLElement {
     const floors = this._getSortedFloors();
     const defaultFloorId = this._getDefaultFloorId(floors);
     const activeFloorId = this._selectedFloorId || defaultFloorId;
+
+    const snap = this._snapshot || {};
+    const nodes = this._editMode ? this._draftNodes : snap.nodes || [];
+    const nodesById = new Map();
+    for (const node of nodes) {
+      if (!node || node.x === undefined || node.y === undefined) {
+        continue;
+      }
+      const nx = Number(node.x);
+      const ny = Number(node.y);
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+        continue;
+      }
+      if (
+        this._isMultiFloor() &&
+        String(node.floor_id || "") !== activeFloorId
+      ) {
+        continue;
+      }
+      const nid = node.id ? String(node.id).trim() : "";
+      if (nid) {
+        nodesById.set(nid, { x: nx, y: ny });
+      }
+      const nName = node.name ? String(node.name).trim() : "";
+      if (nName && !nodesById.has(nName)) {
+        nodesById.set(nName, { x: nx, y: ny });
+      }
+    }
 
     const existingGroups = new Map();
     for (const child of targetsLayer.children) {
@@ -1626,6 +1710,37 @@ class EchoMapCard extends HTMLElement {
       }
       activeIds.add(tid);
 
+      const x = Number(target.x) || 0;
+      const y = Number(target.y) || 0;
+      const accuracy = Math.max(0.2, Number(target.accuracy_m) || 0.6);
+      const state = target.state === "static" ? "static" : "moving";
+      const sensors = this._getTargetSensors(target);
+      const primarySensor =
+        target && target.primary_sensor
+          ? String(target.primary_sensor).trim()
+          : sensors[0] || "";
+
+      if (detectionsLayer && sensors.length > 0) {
+        for (const sensorId of sensors) {
+          const nodePos = nodesById.get(sensorId);
+          if (!nodePos) {
+            continue;
+          }
+          const isPrimary = primarySensor && sensorId === primarySensor;
+          detectionsLayer.appendChild(
+            _svgEl("line", {
+              x1: nodePos.x,
+              y1: nodePos.y,
+              x2: x,
+              y2: y,
+              class: `detection-link${isPrimary ? " primary" : ""}`,
+              "data-target-id": tid,
+              "data-sensor-id": sensorId,
+            })
+          );
+        }
+      }
+
       const trail = Array.isArray(target.trail) ? target.trail : [];
       for (let i = 1; i < trail.length; i += 1) {
         const p0 = trail[i - 1];
@@ -1649,6 +1764,7 @@ class EchoMapCard extends HTMLElement {
           class: "target-group",
           "data-target-id": tid,
         });
+        const titleEl = _svgEl("title");
         const halo = _svgEl("circle", { cx: 0, cy: 0, class: "target-halo" });
         const pulse = _svgEl("circle", {
           cx: 0,
@@ -1664,20 +1780,35 @@ class EchoMapCard extends HTMLElement {
         });
         const label = _svgEl("text", { x: 0, y: -0.28, class: "target-label" });
         label.textContent = tid;
-        group.append(halo, pulse, dot, label);
+        const sensorLabel = _svgEl("text", {
+          x: 0,
+          y: -0.24,
+          class: "target-sensors-label",
+        });
+        group.append(titleEl, halo, pulse, dot, label, sensorLabel);
         targetsLayer.appendChild(group);
       }
 
-      const x = Number(target.x) || 0;
-      const y = Number(target.y) || 0;
-      const accuracy = Math.max(0.2, Number(target.accuracy_m) || 0.6);
-      const state = target.state === "static" ? "static" : "moving";
-
       group.style.transform = `translate(${x}px, ${y}px)`;
-      const [halo, pulse, dot] = group.children;
+      group.setAttribute("data-detected-by", sensors.join(","));
+      const [titleEl, halo, pulse, dot, label, sensorLabel] = group.children;
+      if (titleEl) {
+        titleEl.textContent =
+          sensors.length > 0 ? `${tid} • ${sensors.join(", ")}` : tid;
+      }
       halo.setAttribute("r", String(accuracy));
       pulse.style.display = state === "moving" ? "" : "none";
       dot.setAttribute("class", `target-dot ${state}`);
+      if (label && sensorLabel) {
+        if (sensors.length > 0) {
+          label.setAttribute("y", "-0.44");
+          sensorLabel.setAttribute("y", "-0.24");
+          sensorLabel.textContent = this._formatSensorSummary(sensors);
+        } else {
+          label.setAttribute("y", "-0.28");
+          sensorLabel.textContent = "";
+        }
+      }
     }
 
     for (const [tid, group] of existingGroups.entries()) {
@@ -2016,6 +2147,7 @@ class EchoMapCard extends HTMLElement {
             class: "target-group",
             "data-target-id": tid,
           });
+          const titleEl = _svgEl("title");
           const halo = _svgEl("circle", { cx: 0, cy: 0, class: "target-halo" });
           const pulse = _svgEl("circle", {
             cx: 0,
@@ -2031,15 +2163,20 @@ class EchoMapCard extends HTMLElement {
           });
           const label = _svgEl("text", { x: 0, y: -0.3, class: "target-label" });
           label.textContent = tid;
-          group.append(halo, pulse, dot, label);
+          group.append(titleEl, halo, pulse, dot, label);
           refs.gTargets.appendChild(group);
         }
         const x = Number(target.x) || 0;
         const y = Number(target.y) || 0;
         const accuracy = Math.max(0.2, Number(target.accuracy_m) || 0.6);
         const state = target.state === "static" ? "static" : "moving";
+        const sensors = this._getTargetSensors(target);
         group.style.transform = `translate(${x}px, ${y}px)`;
-        const [halo, pulse, dot] = group.children;
+        const [titleEl, halo, pulse, dot] = group.children;
+        if (titleEl) {
+          titleEl.textContent =
+            sensors.length > 0 ? `${tid} • ${sensors.join(", ")}` : tid;
+        }
         halo.setAttribute("r", String(accuracy));
         pulse.style.display = state === "moving" ? "" : "none";
         dot.setAttribute("class", `target-dot ${state}`);

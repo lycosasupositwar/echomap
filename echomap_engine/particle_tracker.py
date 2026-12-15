@@ -22,6 +22,7 @@ class RadioLink:
     kind: str = "csi"
     breathing_energy: float = 0.0
     floor_id: str | None = None
+    nodes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +125,8 @@ class _TargetTrack:
     floor_id: str | None = None
     ema_speed_mps: float = 0.0
     trail: deque[tuple[float, float, float]] = field(default_factory=deque)
+    detected_by: list[str] = field(default_factory=list)
+    primary_sensor: str | None = None
 
 
 def _as_point2d(raw: Any) -> tuple[float, float] | None:
@@ -841,6 +844,25 @@ def wall_collision(
     return collided
 
 
+def _extract_link_nodes(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    """Extract deduplicated sensor/node identifiers from a raw radio link mapping."""
+    seen: list[str] = []
+    for key in ("nodes", "sensors", "sensor_id"):
+        val = raw.get(key)
+        if val is None:
+            continue
+        if isinstance(val, str):
+            item = val.strip()
+            if item and item not in seen:
+                seen.append(item)
+        elif isinstance(val, Sequence) and not isinstance(val, (bytes, bytearray)):
+            for raw_item in val:
+                item = str(raw_item).strip()
+                if item and item not in seen:
+                    seen.append(item)
+    return tuple(seen)
+
+
 def detect_active_rti_links(
     *,
     radio_links: Sequence[Any] | None = None,
@@ -876,6 +898,9 @@ def detect_active_rti_links(
                             kind=raw.kind,
                             breathing_energy=max(0.0, float(raw.breathing_energy)),
                             floor_id=raw.floor_id,
+                            nodes=tuple(
+                                str(n).strip() for n in raw.nodes if str(n).strip()
+                            ),
                         )
                     )
                 continue
@@ -890,6 +915,7 @@ def detect_active_rti_links(
             link_floor = str(raw_floor).strip() if raw_floor else None
             start = _as_point2d(raw.get("from", raw.get("start")))
             end = _as_point2d(raw.get("to", raw.get("end")))
+            link_nodes = _extract_link_nodes(raw)
             if (start is None or end is None) and "nodes" in raw:
                 pair = raw.get("nodes")
                 if isinstance(pair, (tuple, list)) and len(pair) == 2:
@@ -931,6 +957,7 @@ def detect_active_rti_links(
                     kind=kind,
                     breathing_energy=max(0.0, breathing),
                     floor_id=link_floor,
+                    nodes=link_nodes,
                 )
             )
 
@@ -955,6 +982,7 @@ def detect_active_rti_links(
                     intensity=min(5.0, max(0.05, val * 4.0)),
                     kind="csi",
                     floor_id=_pair_floor(a, b),
+                    nodes=(a, b),
                 )
             )
 
@@ -979,6 +1007,7 @@ def detect_active_rti_links(
                     intensity=min(5.0, max(0.05, val / 25.0)),
                     kind="zigbee",
                     floor_id=_pair_floor(a, b),
+                    nodes=(a, b),
                 )
             )
 
@@ -1642,6 +1671,197 @@ class ParticleTracker:
         while trail and trail[0][0] < cutoff:
             trail.popleft()
 
+    @staticmethod
+    def _clean_link_sensor_id(link_id: str) -> str:
+        sid = str(link_id or "").strip()
+        for prefix in ("csi_node:", "csi_room:"):
+            if sid.startswith(prefix):
+                return sid[len(prefix) :].strip()
+        return sid
+
+    @staticmethod
+    def _match_endpoint_node(
+        point: tuple[float, float],
+        link_floor: str | None,
+        node_positions: Mapping[str, tuple[float, float]],
+        node_floors: Mapping[str, str | None],
+        *,
+        max_dist_m: float = 0.5,
+    ) -> str | None:
+        best_nid: str | None = None
+        best_dist = max_dist_m
+        for nid, pos in sorted(node_positions.items()):
+            nf = node_floors.get(nid)
+            if nf is not None and link_floor is not None and nf != link_floor:
+                continue
+            d = math.hypot(pos[0] - point[0], pos[1] - point[1])
+            if d <= best_dist:
+                best_dist = d
+                best_nid = nid
+        return best_nid
+
+    def _compute_track_sensors(
+        self,
+        *,
+        x: float,
+        y: float,
+        floor_id: str | None,
+        area_id: str | None,
+        cluster_links: Sequence[RadioLink],
+        active_links: Sequence[RadioLink],
+        node_positions: Mapping[str, tuple[float, float]],
+        node_floors: Mapping[str, str | None],
+        plugs: Sequence[PlugState],
+        doors: Sequence[DoorEvent],
+        room_polygons: Mapping[str, Any],
+        rooms: Sequence[Mapping[str, Any]] | None,
+        breathing_by_area: Mapping[str, float] | None,
+        timestamp: float,
+        wasp_confirmed: bool,
+    ) -> tuple[list[str], str | None]:
+        """Compute contributing sensors (`detected_by`) and `primary_sensor` for a target."""
+        scores: dict[str, float] = {}
+
+        if cluster_links:
+            starts = np.asarray([lnk.start for lnk in cluster_links], dtype=np.float64)
+            ends = np.asarray([lnk.end for lnk in cluster_links], dtype=np.float64)
+            pt = np.asarray([[float(x), float(y)]], dtype=np.float64)
+            dists = point_to_segment_distance(pt, starts, ends)[0]
+            closest_idx = int(np.argmin(dists))
+
+            for idx, lnk in enumerate(cluster_links):
+                d_seg = float(dists[idx])
+                if idx != closest_idx and d_seg > 3.0:
+                    continue
+                sigma = 0.95 if lnk.kind == "zigbee" else 0.65
+                link_contrib = max(1e-4, float(lnk.intensity)) * max(
+                    1e-3, math.exp(-0.5 * (d_seg / sigma) ** 2)
+                )
+                if lnk.nodes:
+                    mid_x = 0.5 * (lnk.start[0] + lnk.end[0])
+                    mid_y = 0.5 * (lnk.start[1] + lnk.end[1])
+                    for n_idx, raw_nid in enumerate(lnk.nodes):
+                        nid = str(raw_nid).strip()
+                        if not nid:
+                            continue
+                        if nid in node_positions:
+                            nx, ny = node_positions[nid]
+                        elif len(lnk.nodes) == 2 and n_idx == 0:
+                            nx, ny = lnk.start
+                        elif len(lnk.nodes) == 2 and n_idx == 1:
+                            nx, ny = lnk.end
+                        else:
+                            nx, ny = mid_x, mid_y
+                        d_node = math.hypot(x - nx, y - ny)
+                        scores[nid] = scores.get(nid, 0.0) + link_contrib / (0.25 + d_node)
+                else:
+                    matched_endpoints: list[tuple[str, tuple[float, float]]] = []
+                    seen_ep: set[str] = set()
+                    for ep in (lnk.start, lnk.end):
+                        ep_nid = self._match_endpoint_node(
+                            ep, lnk.floor_id, node_positions, node_floors
+                        )
+                        if ep_nid and ep_nid not in seen_ep:
+                            seen_ep.add(ep_nid)
+                            matched_endpoints.append((ep_nid, node_positions[ep_nid]))
+                    if matched_endpoints:
+                        for ep_nid, (nx, ny) in matched_endpoints:
+                            d_node = math.hypot(x - nx, y - ny)
+                            scores[ep_nid] = scores.get(ep_nid, 0.0) + link_contrib / (
+                                0.25 + d_node
+                            )
+                    else:
+                        sid = self._clean_link_sensor_id(lnk.link_id)
+                        if sid:
+                            scores[sid] = scores.get(sid, 0.0) + link_contrib
+
+        if wasp_confirmed and area_id:
+            for plug in plugs:
+                if plug.area_id != area_id:
+                    continue
+                thr = (
+                    plug.threshold_w
+                    if plug.threshold_w is not None
+                    else self.plug_power_threshold_w
+                )
+                if plug.power_w <= thr:
+                    continue
+                safe_thr = max(1.0, float(thr))
+                base = 1.5 + min(3.0, float(plug.power_w) / safe_thr)
+                if plug.position is not None:
+                    d_plug = math.hypot(x - plug.position[0], y - plug.position[1])
+                    base /= 0.25 + d_plug
+                scores[plug.entity_id] = scores.get(plug.entity_id, 0.0) + base
+
+            floor_rooms = _rooms_for_floor(rooms, floor_id)
+            breathing = self._area_breathing_energy(
+                area_id, breathing_by_area, active_links, floor_rooms
+            )
+            if breathing >= self.breathing_threshold:
+                attributed_from_links = False
+                for lnk in active_links:
+                    if lnk.breathing_energy < self.breathing_threshold:
+                        continue
+                    mid_x = 0.5 * (lnk.start[0] + lnk.end[0])
+                    mid_y = 0.5 * (lnk.start[1] + lnk.end[1])
+                    if find_area_for_point(mid_x, mid_y, floor_rooms) != area_id:
+                        continue
+                    b_score = 1.5 + float(lnk.breathing_energy) * 10.0
+                    if lnk.nodes:
+                        for raw_nid in lnk.nodes:
+                            nid = str(raw_nid).strip()
+                            if nid:
+                                scores[nid] = scores.get(nid, 0.0) + b_score
+                                attributed_from_links = True
+                    else:
+                        sid = self._clean_link_sensor_id(lnk.link_id)
+                        if sid:
+                            scores[sid] = scores.get(sid, 0.0) + b_score
+                            attributed_from_links = True
+
+                if not attributed_from_links:
+                    poly = room_polygons.get(area_id)
+                    room_nodes: list[tuple[str, tuple[float, float]]] = []
+                    if poly and node_positions:
+                        cand_ids: list[str] = []
+                        cand_pts: list[tuple[float, float]] = []
+                        for nid, pos in sorted(node_positions.items()):
+                            nf = node_floors.get(nid)
+                            if nf is not None and floor_id is not None and nf != floor_id:
+                                continue
+                            cand_ids.append(nid)
+                            cand_pts.append(pos)
+                        if cand_pts:
+                            inside_mask = points_in_polygon(
+                                np.asarray(cand_pts, dtype=np.float64), poly
+                            )
+                            for idx, is_in in enumerate(inside_mask):
+                                if bool(is_in):
+                                    room_nodes.append((cand_ids[idx], cand_pts[idx]))
+                    b_score = 1.5 + float(breathing) * 10.0
+                    if room_nodes:
+                        for nid, (nx, ny) in room_nodes:
+                            d_node = math.hypot(x - nx, y - ny)
+                            scores[nid] = scores.get(nid, 0.0) + b_score / (0.25 + d_node)
+                    else:
+                        b_sid = f"csi_breathing:{area_id}"
+                        scores[b_sid] = scores.get(b_sid, 0.0) + b_score
+
+            for door in self._doors_for_area(area_id, doors, room_polygons):
+                if not door.is_passable(timestamp, self.door_grace_s):
+                    scores[door.door_id] = scores.get(door.door_id, 0.0) + 0.4
+        elif not cluster_links and area_id:
+            for door in self._doors_for_area(area_id, doors, room_polygons):
+                if door.is_passable(timestamp, self.door_grace_s):
+                    scores[door.door_id] = scores.get(door.door_id, 0.0) + 0.6
+
+        if not scores:
+            return [], None
+
+        ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+        detected_by = [sid for sid, _ in ranked]
+        return detected_by, detected_by[0]
+
     def _spawn_track(
         self,
         cluster: _ObservationCluster,
@@ -1736,6 +1956,8 @@ class ParticleTracker:
     ) -> list[dict[str, Any]]:
         """Advance the particle filter by one step and return target JSON dicts."""
         ts = float(time.time() if timestamp is None else timestamp)
+        positions = _normalize_node_positions(node_positions)
+        node_floors = _normalize_node_floors(node_positions)
         walls = _normalize_walls(inferred_walls)
         doors = _normalize_doors(door_events)
         plugs = _normalize_plugs(power_plugs)
@@ -1938,6 +2160,23 @@ class ParticleTracker:
                 track.last_update_ts = ts
                 track.last_active_ts = ts
                 self._trim_and_append_trail(track.trail, ts, nx, ny)
+                track.detected_by, track.primary_sensor = self._compute_track_sensors(
+                    x=nx,
+                    y=ny,
+                    floor_id=track.floor_id,
+                    area_id=track.area_id,
+                    cluster_links=cluster.links,
+                    active_links=active_links,
+                    node_positions=positions,
+                    node_floors=node_floors,
+                    plugs=plugs,
+                    doors=doors,
+                    room_polygons=room_polygons,
+                    rooms=rooms,
+                    breathing_by_area=breathing_by_area,
+                    timestamp=ts,
+                    wasp_confirmed=False,
+                )
             else:
                 area_id = track.area_id
                 active_floor = track.floor_id
@@ -2002,6 +2241,23 @@ class ParticleTracker:
                     track.last_update_ts = ts
                     track.last_active_ts = ts
                     self._trim_and_append_trail(track.trail, ts, nx, ny)
+                    track.detected_by, track.primary_sensor = self._compute_track_sensors(
+                        x=nx,
+                        y=ny,
+                        floor_id=track.floor_id,
+                        area_id=track.area_id,
+                        cluster_links=(),
+                        active_links=active_links,
+                        node_positions=positions,
+                        node_floors=node_floors,
+                        plugs=plugs,
+                        doors=doors,
+                        room_polygons=room_polygons,
+                        rooms=rooms,
+                        breathing_by_area=breathing_by_area,
+                        timestamp=ts,
+                        wasp_confirmed=True,
+                    )
                 else:
                     if (ts - track.last_active_ts) > self.inactivity_timeout_s:
                         expired_track_ids.append(tid)
@@ -2028,6 +2284,23 @@ class ParticleTracker:
                         track.state = "static"
                     track.last_update_ts = ts
                     self._trim_and_append_trail(track.trail, ts, nx, ny)
+                    track.detected_by, track.primary_sensor = self._compute_track_sensors(
+                        x=nx,
+                        y=ny,
+                        floor_id=track.floor_id,
+                        area_id=track.area_id,
+                        cluster_links=(),
+                        active_links=active_links,
+                        node_positions=positions,
+                        node_floors=node_floors,
+                        plugs=plugs,
+                        doors=doors,
+                        room_polygons=room_polygons,
+                        rooms=rooms,
+                        breathing_by_area=breathing_by_area,
+                        timestamp=ts,
+                        wasp_confirmed=False,
+                    )
 
         for tid in expired_track_ids:
             self._tracks.pop(tid, None)
@@ -2103,6 +2376,23 @@ class ParticleTracker:
                 floor_elevations=floor_elevations,
                 timestamp=ts,
             )
+            new_track.detected_by, new_track.primary_sensor = self._compute_track_sensors(
+                x=new_track.x,
+                y=new_track.y,
+                floor_id=new_track.floor_id,
+                area_id=new_track.area_id,
+                cluster_links=cluster.links,
+                active_links=active_links,
+                node_positions=positions,
+                node_floors=node_floors,
+                plugs=plugs,
+                doors=doors,
+                room_polygons=room_polygons,
+                rooms=rooms,
+                breathing_by_area=breathing_by_area,
+                timestamp=ts,
+                wasp_confirmed=False,
+            )
             self._tracks[new_track.target_id] = new_track
             if new_track.area_id is not None:
                 occupied_areas.add(new_track.area_id)
@@ -2143,6 +2433,8 @@ class ParticleTracker:
                 "state": track.state,
                 "area_id": track.area_id,
                 "trail": [[round(tx, 3), round(ty, 3)] for _, tx, ty in track.trail],
+                "detected_by": list(track.detected_by),
+                "primary_sensor": track.primary_sensor,
             }
             if multifloor_active:
                 entry["floor_id"] = track.floor_id

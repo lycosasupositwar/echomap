@@ -260,6 +260,28 @@ def test_lovelace_card_js_syntax_with_node_if_available() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
+def test_lovelace_card_sensor_detection_links_and_labels() -> None:
+    js_src = _CARD_PATH.read_text(encoding="utf-8")
+    _assert_balanced_js_delimiters(js_src)
+
+    assert 'if (!customElements.get("echomap-card"))' in js_src
+    for feature in (
+        "layer-detections",
+        "detection-link",
+        "target-sensors-label",
+        "_getTargetSensors(",
+        "_formatSensorSummary(",
+        "detected_by",
+        "primary_sensor",
+        "data-detected-by",
+        "data-sensor-id",
+        "stroke-dasharray",
+        "•",
+        "Array.isArray(target.detected_by)",
+    ):
+        assert feature in js_src
+
+
 def test_lovelace_card_bundled_integration_parity() -> None:
     assert _BUNDLED_CARD_PATH.is_file()
     assert _BUNDLED_CARD_PATH.read_bytes() == _CARD_PATH.read_bytes()

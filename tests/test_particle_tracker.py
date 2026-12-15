@@ -261,6 +261,8 @@ def test_wasp_in_a_box_static_hold_breathing_and_zigbee_plug() -> None:
     assert targets[0]["id"] == "person_1"
     assert targets[0]["area_id"] == "salon"
     assert targets[0]["state"] == "static"
+    assert targets[0]["primary_sensor"] == "csi_breathing:salon"
+    assert targets[0]["detected_by"] == ["csi_breathing:salon", "door_salon"]
 
     # 2) Breathing drops to 0, but Zigbee TV plug consumes 95 W (> 15 W).
     tv_plug = PlugState(
@@ -283,6 +285,8 @@ def test_wasp_in_a_box_static_hold_breathing_and_zigbee_plug() -> None:
     assert len(targets) == 1
     assert targets[0]["area_id"] == "salon"
     assert targets[0]["state"] == "static"
+    assert targets[0]["primary_sensor"] == "sensor.tv_power"
+    assert targets[0]["detected_by"] == ["sensor.tv_power", "door_salon"]
 
     # 3) Plug turns off (1.5 W) and no breathing -> target expires after inactivity_timeout_s.
     idle_plug = {"entity_id": "sensor.tv_power", "area_id": "salon", "power_w": 1.5}
@@ -492,13 +496,96 @@ def test_engine_step_tracking_json_schema_and_sliding_10s_trail() -> None:
         "state",
         "area_id",
         "trail",
+        "detected_by",
+        "primary_sensor",
     }
     assert target["id"] == "person_1"
     assert target["state"] in {"moving", "static"}
     assert target["area_id"] == "salon"
     assert target["accuracy_m"] >= 0.25
+    assert target["detected_by"] == ["walk_link"]
+    assert target["primary_sensor"] == "walk_link"
 
     # Trail covers only the last 10 seconds (21 samples at 0.5 s cadence, not all 31).
     assert 15 <= len(target["trail"]) <= 21
     assert target["trail"][-1] == [target["x"], target["y"]]
     assert target["trail"][0][0] > 1.5
+
+
+def test_target_detected_by_and_primary_sensor_attribution() -> None:
+    from echomap_engine.engine import DemoScenarioSimulator
+
+    bounds, rooms, walls = _two_room_layout()
+    nodes = {
+        "esp_salon_a": (1.0, 2.5),
+        "esp_salon_b": (5.0, 2.5),
+        "esp_cuisine_a": (7.0, 2.5),
+        "esp_cuisine_b": (10.5, 2.5),
+    }
+    tracker = ParticleTracker(num_particles=180, inactivity_timeout_s=10.0, seed=42)
+
+    # 1) Active CSI link with node_positions: both endpoints in detected_by, closest is primary_sensor.
+    for idx in range(3):
+        targets = tracker.step(
+            bounds=bounds,
+            rooms=rooms,
+            inferred_walls=walls,
+            node_positions=nodes,
+            radio_links=[
+                RadioLink(
+                    "csi:esp_salon_a-esp_salon_b",
+                    (1.0, 2.5),
+                    (5.0, 2.5),
+                    intensity=2.6,
+                    kind="csi",
+                    nodes=("esp_salon_a", "esp_salon_b"),
+                ),
+                RadioLink(
+                    "csi:near_a",
+                    (0.8, 2.0),
+                    (1.4, 3.0),
+                    intensity=3.2,
+                    kind="csi",
+                    nodes=("esp_salon_a",),
+                ),
+            ],
+            timestamp=10.0 + idx * 0.5,
+        )
+    assert len(targets) == 1
+    assert set(targets[0]["detected_by"]) >= {"esp_salon_a", "esp_salon_b"}
+    assert targets[0]["primary_sensor"] == "esp_salon_a"
+
+    # 2) Breathing CSI hold attributes to positioned room node when available.
+    closed_door = DoorEvent(
+        door_id="door_salon",
+        is_open=False,
+        position=(6.2, 2.5),
+        area_ids=("salon", "cuisine"),
+    )
+    for ts in (15.0, 25.0):
+        targets = tracker.step(
+            bounds=bounds,
+            rooms=rooms,
+            inferred_walls=walls,
+            node_positions={"esp_salon_a": (1.5, 2.5)},
+            radio_links=[],
+            door_events=[closed_door],
+            breathing_by_area={"salon": 0.09},
+            timestamp=ts,
+        )
+    assert len(targets) == 1
+    assert targets[0]["primary_sensor"] == "esp_salon_a"
+    assert "esp_salon_a" in targets[0]["detected_by"]
+    assert "door_salon" in targets[0]["detected_by"]
+
+    # 3) DemoScenarioSimulator populates non-empty detected_by & primary_sensor on same floor.
+    sim = DemoScenarioSimulator(num_targets=2, tick_hz=2.0, seed=42)
+    snap = sim.next_snapshot(timestamp=200.0)
+    node_floors = {str(n["id"]): n.get("floor_id") for n in snap["nodes"]}
+    assert len(snap["targets"]) >= 1
+    for target in snap["targets"]:
+        assert isinstance(target["detected_by"], list)
+        assert len(target["detected_by"]) >= 1
+        assert target["primary_sensor"] in target["detected_by"]
+        for sid in target["detected_by"]:
+            assert node_floors.get(sid) == target["floor_id"]

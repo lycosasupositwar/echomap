@@ -52,6 +52,10 @@ from custom_components.echomap.device_tracker import (
     async_setup_entry as async_setup_device_trackers,
 )
 from custom_components.echomap.hub import EchoMapHub
+from custom_components.echomap.sensor import (
+    EchoMapNodesCountSensor,
+    async_setup_entry as async_setup_sensors,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _CC_DIR = _REPO_ROOT / "custom_components" / "echomap"
@@ -335,9 +339,16 @@ def test_device_tracker_and_binary_sensor_updates(tmp_path: Path) -> None:
 
         added_trackers: list[EchoMapTargetTracker] = []
         added_sensors: list[EchoMapRoomOccupancySensor] = []
+        added_diag_sensors: list[Any] = []
 
         await async_setup_device_trackers(hass, entry, added_trackers.extend)
         await async_setup_binary_sensors(hass, entry, added_sensors.extend)
+        await async_setup_sensors(hass, entry, added_diag_sensors.extend)
+
+        nodes_sensor = next(
+            s for s in added_diag_sensors if isinstance(s, EchoMapNodesCountSensor)
+        )
+        assert nodes_sensor.extra_state_attributes["detections_by_sensor"] == {}
 
         # Configured room entity is created upfront before first snapshot.
         occ_sensors = [
@@ -361,37 +372,63 @@ def test_device_tracker_and_binary_sensor_updates(tmp_path: Path) -> None:
                     "id": "person_1",
                     "x": 2.4,
                     "y": 1.8,
+                    "z": 0.0,
+                    "floor_id": "rdc",
                     "accuracy_m": 0.75,
                     "state": "moving",
                     "area_id": "salon",
                     "subzone_id": "salon_canape",
+                    "detected_by": ["esp_salon_1", "prise_tele"],
+                    "primary_sensor": "esp_salon_1",
                 },
                 {
                     "id": "person_2",
                     "x": 8.1,
                     "y": 2.2,
+                    "z": 0.0,
+                    "floor_id": "rdc",
                     "accuracy_m": 1.1,
                     "state": "static",
                     "area_id": "cuisine",
+                    "detected_by": ["prise_cuisine"],
+                    "primary_sensor": "prise_cuisine",
                 },
             ],
         }
         hub.ingest_snapshot(snapshot_1)
 
-        # Two trackers created with exact spatial attributes.
+        # Two trackers created with exact spatial & sensor attributes, and home state.
         trackers_by_id = {t.extra_state_attributes["target_id"]: t for t in added_trackers}
         assert set(trackers_by_id.keys()) == {"person_1", "person_2"}
+        write_calls: dict[str, int] = {"person_1": 0, "person_2": 0}
+        for tid, tracker in trackers_by_id.items():
+            tracker.hass = hass
+
+            def _spy_write(target_id: str = tid) -> None:
+                write_calls[target_id] += 1
+
+            tracker.async_write_ha_state = _spy_write  # type: ignore[method-assign]
+
         p1 = trackers_by_id["person_1"]
         assert p1.unique_id == "entry_entities_tracker_person_1"
         assert p1.source_type == "router"
-        assert p1.location_name == "salon"
+        assert p1.location_name == "home"
         assert p1.extra_state_attributes == {
             "target_id": "person_1",
             "x": 2.4,
             "y": 1.8,
+            "z": 0.0,
+            "floor_id": "rdc",
+            "area_id": "salon",
             "accuracy_m": 0.75,
             "state": "moving",
-            "area_id": "salon",
+            "detected_by": ["esp_salon_1", "prise_tele"],
+            "primary_sensor": "esp_salon_1",
+        }
+        assert nodes_sensor.extra_state_attributes["detections_by_sensor"] == {
+            "esp_salon_1": ["person_1"],
+            "prise_cuisine": ["person_2"],
+            "prise_tele": ["person_1"],
         }
 
         # Occupancy sensors cover configured rooms, snapshot rooms, and subzones.
@@ -413,7 +450,7 @@ def test_device_tracker_and_binary_sensor_updates(tmp_path: Path) -> None:
         assert sensors_by_area["cuisine"].is_on is True
         assert sensors_by_area["couloir"].is_on is False
 
-        # Second snapshot: person_1 moves to cuisine, person_2 leaves.
+        # Second snapshot: person_1 stays active even with area_id=None (still "home"); person_2 leaves.
         snapshot_2 = {
             "timestamp": 1001.0,
             "rooms": snapshot_1["rooms"],
@@ -422,25 +459,72 @@ def test_device_tracker_and_binary_sensor_updates(tmp_path: Path) -> None:
                     "id": "person_1",
                     "x": 7.9,
                     "y": 3.0,
+                    "z": 0.0,
+                    "floor_id": "rdc",
                     "accuracy_m": 0.65,
                     "state": "static",
                     "area_id": "cuisine",
+                    "detected_by": ["prise_cuisine", "esp_cuisine_1"],
+                    "primary_sensor": "prise_cuisine",
                 }
             ],
         }
         hub.ingest_snapshot(snapshot_2)
 
-        assert p1.location_name == "cuisine"
+        assert p1.location_name == "home"
         assert p1.extra_state_attributes["x"] == 7.9
+        assert p1.extra_state_attributes["area_id"] == "cuisine"
         assert p1.extra_state_attributes["state"] == "static"
+        assert p1.extra_state_attributes["detected_by"] == ["prise_cuisine", "esp_cuisine_1"]
+        assert p1.extra_state_attributes["primary_sensor"] == "prise_cuisine"
         assert trackers_by_id["person_2"].extra_state_attributes["state"] == "absent"
+        assert trackers_by_id["person_2"].extra_state_attributes["detected_by"] == []
+        assert trackers_by_id["person_2"].extra_state_attributes["primary_sensor"] is None
         assert trackers_by_id["person_2"].location_name == "not_home"
+        assert write_calls["person_1"] == 1
+        assert write_calls["person_2"] == 1
+        assert nodes_sensor.extra_state_attributes["detections_by_sensor"] == {
+            "esp_cuisine_1": ["person_1"],
+            "prise_cuisine": ["person_1"],
+        }
 
         assert sensors_by_area["salon"].is_on is False
         assert sensors_by_area["salon"].extra_state_attributes["occupant_count"] == 0
         assert sensors_by_area["salon_canape"].is_on is False
         assert sensors_by_area["cuisine"].is_on is True
         assert sensors_by_area["cuisine"].extra_state_attributes["occupants"] == ["person_1"]
+
+        # Third snapshot: person_1 active with area_id=None -> still "home"; then empty targets -> "not_home".
+        hub.ingest_snapshot(
+            {
+                "timestamp": 1002.0,
+                "rooms": snapshot_1["rooms"],
+                "targets": [
+                    {
+                        "id": "person_1",
+                        "x": 5.0,
+                        "y": 2.0,
+                        "accuracy_m": 0.8,
+                        "state": "moving",
+                        "area_id": None,
+                        "detected_by": ["esp_salon_2"],
+                        "primary_sensor": "esp_salon_2",
+                    }
+                ],
+            }
+        )
+        assert p1.location_name == "home"
+        assert nodes_sensor.extra_state_attributes["detections_by_sensor"] == {
+            "esp_salon_2": ["person_1"]
+        }
+
+        hub.ingest_snapshot({"timestamp": 1003.0, "rooms": snapshot_1["rooms"], "targets": []})
+        assert p1.location_name == "not_home"
+        assert p1.extra_state_attributes["state"] == "absent"
+        assert p1.extra_state_attributes["detected_by"] == []
+        assert p1.extra_state_attributes["primary_sensor"] is None
+        assert write_calls["person_1"] == 3
+        assert nodes_sensor.extra_state_attributes["detections_by_sensor"] == {}
 
         await hub.async_stop()
 

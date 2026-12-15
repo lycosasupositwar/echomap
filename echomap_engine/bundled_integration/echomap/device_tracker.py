@@ -52,14 +52,21 @@ class EchoMapTargetTracker(TrackerEntity):
         entry_id: str,
         target_id: str,
         initial_target: Mapping[str, Any] | None = None,
+        hub: Any = None,
     ) -> None:
         self._entry_id = entry_id
         self._target_id = target_id
+        self._hub = hub
+        self._is_present: bool = initial_target is not None
         self._x: float | None = None
         self._y: float | None = None
+        self._z: float | None = None
+        self._floor_id: str | None = None
         self._accuracy_m: float | None = None
         self._motion_state: str = "unknown"
         self._area_id: str | None = None
+        self._detected_by: list[str] = []
+        self._primary_sensor: str | None = None
         if initial_target is not None:
             self._apply_target_fields(initial_target)
 
@@ -89,7 +96,18 @@ class EchoMapTargetTracker(TrackerEntity):
 
     @property
     def location_name(self) -> str:
-        return self._area_id if self._area_id else "not_home"
+        if self._hub is not None:
+            snapshot = getattr(self._hub, "latest_snapshot", None)
+            if isinstance(snapshot, Mapping):
+                targets = snapshot.get("targets")
+                if isinstance(targets, list):
+                    is_active = any(
+                        isinstance(t, Mapping)
+                        and str(t.get("id") or "") == self._target_id
+                        for t in targets
+                    )
+                    return "home" if is_active else "not_home"
+        return "home" if self._is_present else "not_home"
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -97,19 +115,42 @@ class EchoMapTargetTracker(TrackerEntity):
             "target_id": self._target_id,
             "x": self._x,
             "y": self._y,
+            "z": self._z,
+            "floor_id": self._floor_id,
+            "area_id": self._area_id,
             "accuracy_m": self._accuracy_m,
             "state": self._motion_state,
-            "area_id": self._area_id,
+            "detected_by": list(self._detected_by),
+            "primary_sensor": self._primary_sensor,
         }
 
     def _apply_target_fields(self, target: Mapping[str, Any]) -> None:
+        self._is_present = True
         self._x = _to_float_or_none(target.get("x"))
         self._y = _to_float_or_none(target.get("y"))
+        self._z = _to_float_or_none(target.get("z"))
+        raw_floor = target.get("floor_id")
+        self._floor_id = str(raw_floor).strip() if raw_floor else None
         self._accuracy_m = _to_float_or_none(target.get("accuracy_m"))
         raw_state = target.get("state")
         self._motion_state = str(raw_state) if raw_state is not None else "unknown"
         raw_area = target.get("area_id")
         self._area_id = str(raw_area).strip() if raw_area else None
+
+        raw_detected = target.get("detected_by")
+        detected: list[str] = []
+        if isinstance(raw_detected, (list, tuple)):
+            for item in raw_detected:
+                sid = str(item or "").strip()
+                if sid and sid not in detected:
+                    detected.append(sid)
+        self._detected_by = detected
+
+        raw_primary = target.get("primary_sensor")
+        primary = str(raw_primary).strip() if raw_primary else None
+        if primary is None and detected:
+            primary = detected[0]
+        self._primary_sensor = primary
 
     def update_from_target(self, target: Mapping[str, Any]) -> None:
         """Update target spatial attributes from an EchoMap snapshot."""
@@ -119,8 +160,11 @@ class EchoMapTargetTracker(TrackerEntity):
 
     def mark_missing(self) -> None:
         """Mark target as absent when omitted from the latest snapshot."""
+        self._is_present = False
         self._motion_state = "absent"
         self._area_id = None
+        self._detected_by = []
+        self._primary_sensor = None
         if getattr(self, "hass", None) is not None:
             self.async_write_ha_state()
 
@@ -151,8 +195,12 @@ async def async_setup_entry(
 
     @callback
     def _handle_snapshot(snapshot: Mapping[str, Any]) -> None:
-        targets = snapshot.get("targets", [])
-        if not isinstance(targets, list):
+        raw_targets = snapshot.get("targets", [])
+        if raw_targets is None:
+            targets: list[Any] = []
+        elif isinstance(raw_targets, list):
+            targets = raw_targets
+        else:
             return
 
         new_entities: list[EchoMapTargetTracker] = []
@@ -167,7 +215,9 @@ async def async_setup_entry(
             target_id = str(raw_id)
             seen_ids.add(target_id)
             if target_id not in trackers:
-                tracker = EchoMapTargetTracker(entry.entry_id, target_id, target)
+                tracker = EchoMapTargetTracker(
+                    entry.entry_id, target_id, target, hub=hub
+                )
                 trackers[target_id] = tracker
                 if tracker.unique_id not in registered_unique_ids:
                     registered_unique_ids.add(tracker.unique_id)

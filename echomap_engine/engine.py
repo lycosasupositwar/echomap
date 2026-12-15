@@ -376,6 +376,8 @@ def step_tracking(
         fid = t_item.get("floor_id")
         if "z" not in t_item:
             t_item["z"] = round(elev_by_floor.get(fid, 0.0), 3) if fid else 0.0
+        t_item.setdefault("detected_by", [])
+        t_item.setdefault("primary_sensor", None)
         enriched_targets.append(t_item)
 
     return {
@@ -552,6 +554,34 @@ class DemoScenarioSimulator:
         ]
         return waypoints[step_idx % len(waypoints)]
 
+    def _closest_floor_nodes(
+        self,
+        x: float,
+        y: float,
+        floor_id: str,
+        *,
+        limit: int = 2,
+    ) -> tuple[str, ...]:
+        candidates: list[tuple[float, str]] = []
+        for node in self._nodes:
+            nid = str(node.get("id") or "").strip()
+            if not nid:
+                continue
+            resolved_floor = (
+                self._node_floor_overrides.get(nid)
+                if nid in self._node_floor_overrides
+                else node.get("floor_id")
+            )
+            if str(resolved_floor or "") != floor_id:
+                continue
+            try:
+                dist = math.hypot(float(node["x"]) - x, float(node["y"]) - y)
+            except (KeyError, TypeError, ValueError):
+                continue
+            candidates.append((dist, nid))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return tuple(nid for _, nid in candidates[:limit])
+
     def next_snapshot(self, timestamp: float | None = None) -> dict[str, Any]:
         """Advance the demo simulation by one tick and return the tracking snapshot."""
         dt = 1.0 / self.tick_hz
@@ -568,6 +598,7 @@ class DemoScenarioSimulator:
                 intensity=2.4,
                 kind="csi",
                 floor_id=floor1,
+                nodes=self._closest_floor_nodes(x1, y1, floor1, limit=2),
             )
         ]
 
@@ -582,6 +613,7 @@ class DemoScenarioSimulator:
                     intensity=2.3,
                     kind="zigbee",
                     floor_id="rdc",
+                    nodes=self._closest_floor_nodes(x2, y2, "rdc", limit=2),
                 )
             )
 
@@ -879,6 +911,7 @@ class LiveIngestionPipeline:
                         end=node_positions[other_id],
                         intensity=intensity,
                         kind="csi",
+                        nodes=(matched_node, other_id),
                     )
                 )
             elif self._rooms:
@@ -902,6 +935,7 @@ class LiveIngestionPipeline:
                             end=(cx + 0.4, cy + 0.4),
                             intensity=intensity,
                             kind="csi",
+                            nodes=(sensor_id,),
                         )
                     )
         return links

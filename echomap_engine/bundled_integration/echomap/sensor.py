@@ -106,6 +106,36 @@ def _get_unassigned_node_names(hub: Any) -> list[str]:
     return sorted(set(unassigned))
 
 
+def _get_detections_by_sensor(hub: Any) -> dict[str, list[str]]:
+    snapshot = getattr(hub, "latest_snapshot", None)
+    if not isinstance(snapshot, Mapping):
+        return {}
+    targets = snapshot.get("targets")
+    if not isinstance(targets, list):
+        return {}
+    detections: dict[str, set[str]] = {}
+    for target in targets:
+        if not isinstance(target, Mapping):
+            continue
+        target_id = str(target.get("id") or "").strip()
+        if not target_id:
+            continue
+        sensor_ids: set[str] = set()
+        raw_detected = target.get("detected_by")
+        if isinstance(raw_detected, (list, tuple)):
+            for raw_sid in raw_detected:
+                sid = str(raw_sid or "").strip()
+                if sid:
+                    sensor_ids.add(sid)
+        raw_primary = target.get("primary_sensor")
+        primary_sid = str(raw_primary or "").strip()
+        if primary_sid:
+            sensor_ids.add(primary_sid)
+        for sid in sensor_ids:
+            detections.setdefault(sid, set()).add(target_id)
+    return {sid: sorted(tids) for sid, tids in sorted(detections.items())}
+
+
 class _EchoMapDiagnosticSensorBase(SensorEntity):
     """Shared base for EchoMap diagnostic sensor entities."""
 
@@ -169,7 +199,10 @@ class EchoMapNodesCountSensor(_EchoMapDiagnosticSensorBase):
                 if str(n.get("name") or n.get("id") or n.get("entity_id") or "").strip()
             }
         )
-        return {"nodes": names}
+        return {
+            "nodes": names,
+            "detections_by_sensor": _get_detections_by_sensor(self._hub),
+        }
 
 
 class EchoMapDoorsCountSensor(_EchoMapDiagnosticSensorBase):

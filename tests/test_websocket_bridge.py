@@ -133,9 +133,14 @@ def test_demo_simulator_produces_valid_moving_snapshots() -> None:
             "state",
             "area_id",
             "trail",
+            "detected_by",
+            "primary_sensor",
         }
         assert target["state"] in {"moving", "static"}
         assert len(target["trail"]) >= 2
+        assert isinstance(target["detected_by"], list)
+        assert len(target["detected_by"]) >= 1
+        assert target["primary_sensor"] in target["detected_by"]
 
     # Target positions evolve smoothly across ticks.
     p1_first = first["targets"][0]
