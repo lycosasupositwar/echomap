@@ -25,8 +25,65 @@ from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
-DOOR_DEVICE_CLASSES = frozenset({"door", "opening", "window"})
-CSI_KEYWORDS = ("csi", "ftm", "respiration", "variance")
+DOOR_DEVICE_CLASSES = frozenset({"door", "opening", "window", "garage_door"})
+CSI_KEYWORDS = (
+    "csi",
+    "ftm",
+    "respiration",
+    "echomap",
+    "csi_variance",
+    "ftm_distance",
+    "rtt",
+)
+EXCLUDED_ENTITY_CATEGORIES = frozenset({"diagnostic", "config"})
+EXCLUDED_CSI_DEVICE_CLASSES = frozenset(
+    {
+        "temperature",
+        "humidity",
+        "signal_strength",
+        "illuminance",
+        "battery",
+        "voltage",
+        "current",
+        "energy",
+        "timestamp",
+        "duration",
+        "enum",
+        "frequency",
+        "pressure",
+    }
+)
+EXCLUDED_SYSTEM_KEYWORDS = (
+    "nspanel",
+    "blueprint",
+    "nextion",
+    "tft",
+    "display",
+    "brightness",
+    "screensaver",
+    "notification",
+    "current_page",
+    "charset",
+    "version",
+    "rssi",
+    "uptime",
+    "wifi_signal",
+    "free_heap",
+    "bluetooth",
+)
+EXCLUDED_DOOR_KEYWORDS = (
+    "nspanel",
+    "blueprint",
+    "nextion",
+    "tft",
+    "display",
+    "battery_low",
+    "tamper",
+    "button",
+    "microphone",
+    "connectivity",
+)
+POWER_UNITS = frozenset({"w", "kw"})
 PLUG_SENSOR_DEVICE_CLASSES = frozenset({"power", "current", "energy"})
 _PLUG_PLATFORMS = frozenset({"zha", "zigbee2mqtt", "mqtt"})
 _PLUG_SUFFIXES = (
@@ -336,21 +393,86 @@ def _get_live_state(hass: Any, entity_id: str) -> Any | None:
     return None
 
 
-def _matches_csi_keywords(
-    entity_id: str,
-    unique_id: str | None,
-    attributes: Mapping[str, Any] | None,
+def _normalize_entity_category(raw_cat: Any) -> str:
+    if raw_cat is None:
+        return ""
+    val = getattr(raw_cat, "value", raw_cat)
+    return str(val or "").strip().lower()
+
+
+def _contains_any_keyword(
+    parts: Iterable[str | None], keywords: Iterable[str]
 ) -> bool:
-    haystack_parts: list[str] = [entity_id.lower()]
-    if unique_id:
-        haystack_parts.append(str(unique_id).lower())
-    if isinstance(attributes, Mapping):
-        for key, val in attributes.items():
-            haystack_parts.append(str(key).lower())
-            if val is not None:
-                haystack_parts.append(str(val).lower())
-    haystack = " ".join(haystack_parts)
-    return any(keyword in haystack for keyword in CSI_KEYWORDS)
+    haystack = " ".join(str(p).strip().lower() for p in parts if p)
+    if not haystack:
+        return False
+    return any(kw in haystack for kw in keywords)
+
+
+def _is_valid_csi_sensor(item: Mapping[str, Any]) -> bool:
+    entity_id = str(item.get("entity_id") or "")
+    if not entity_id.startswith("sensor."):
+        return False
+    if str(item.get("entity_category") or "") in EXCLUDED_ENTITY_CATEGORIES:
+        return False
+    if str(item.get("device_class") or "") in EXCLUDED_CSI_DEVICE_CLASSES:
+        return False
+    if _contains_any_keyword(
+        (
+            entity_id,
+            item.get("unique_id"),
+            item.get("original_name"),
+            item.get("device_name"),
+        ),
+        EXCLUDED_SYSTEM_KEYWORDS,
+    ):
+        return False
+    return _contains_any_keyword(
+        (entity_id, item.get("unique_id"), item.get("original_name")),
+        CSI_KEYWORDS,
+    )
+
+
+def _is_valid_power_sensor(item: Mapping[str, Any]) -> bool:
+    entity_id = str(item.get("entity_id") or "")
+    if not entity_id.startswith("sensor."):
+        return False
+    if str(item.get("entity_category") or "") in EXCLUDED_ENTITY_CATEGORIES:
+        return False
+    if _contains_any_keyword(
+        (
+            entity_id,
+            item.get("unique_id"),
+            item.get("original_name"),
+            item.get("device_name"),
+        ),
+        EXCLUDED_SYSTEM_KEYWORDS,
+    ):
+        return False
+    dc = str(item.get("device_class") or "")
+    if dc == "power":
+        return True
+    unit = str(item.get("unit_of_measurement") or "")
+    return dc == "" and unit in POWER_UNITS
+
+
+def _is_valid_door_sensor(item: Mapping[str, Any]) -> bool:
+    entity_id = str(item.get("entity_id") or "")
+    if not entity_id.startswith("binary_sensor."):
+        return False
+    if str(item.get("device_class") or "") not in DOOR_DEVICE_CLASSES:
+        return False
+    if str(item.get("entity_category") or "") in EXCLUDED_ENTITY_CATEGORIES:
+        return False
+    return not _contains_any_keyword(
+        (
+            entity_id,
+            item.get("unique_id"),
+            item.get("original_name"),
+            item.get("device_name"),
+        ),
+        EXCLUDED_DOOR_KEYWORDS,
+    )
 
 
 async def async_discover_ha_context(
@@ -409,6 +531,21 @@ async def async_discover_ha_context(
             device_class = str(raw_dc).strip().lower() if raw_dc else ""
             raw_uid = getattr(entry, "unique_id", None) or attrs_map.get("unique_id")
             unique_id = str(raw_uid).strip() if raw_uid else None
+            entity_category = _normalize_entity_category(
+                getattr(entry, "entity_category", None)
+                or attrs_map.get("entity_category")
+            )
+            original_name = str(
+                getattr(entry, "original_name", None)
+                or getattr(entry, "name", None)
+                or attrs_map.get("friendly_name")
+                or ""
+            ).strip()
+            unit_of_measurement = str(
+                getattr(entry, "unit_of_measurement", None)
+                or attrs_map.get("unit_of_measurement")
+                or ""
+            ).strip().lower()
 
             candidates.append(
                 {
@@ -420,6 +557,9 @@ async def async_discover_ha_context(
                     "device_class": device_class,
                     "platform": platform,
                     "unique_id": unique_id,
+                    "entity_category": entity_category,
+                    "original_name": original_name,
+                    "unit_of_measurement": unit_of_measurement,
                     "attributes": attrs_map,
                 }
             )
@@ -450,6 +590,13 @@ async def async_discover_ha_context(
                 device_class = str(raw_dc).strip().lower() if raw_dc else ""
                 raw_uid = attrs_map.get("unique_id")
                 unique_id = str(raw_uid).strip() if raw_uid else None
+                entity_category = _normalize_entity_category(
+                    attrs_map.get("entity_category")
+                )
+                original_name = str(attrs_map.get("friendly_name") or "").strip()
+                unit_of_measurement = str(
+                    attrs_map.get("unit_of_measurement") or ""
+                ).strip().lower()
                 candidates.append(
                     {
                         "entity_id": entity_id,
@@ -460,6 +607,9 @@ async def async_discover_ha_context(
                         "device_class": device_class,
                         "platform": platform,
                         "unique_id": unique_id,
+                        "entity_category": entity_category,
+                        "original_name": original_name,
+                        "unit_of_measurement": unit_of_measurement,
                         "attributes": attrs_map,
                     }
                 )
@@ -477,15 +627,17 @@ async def async_discover_ha_context(
         dc = item["device_class"]
         plat = item["platform"]
         did = item.get("device_id")
-        is_primary_plug = (
-            (eid.startswith("sensor.") and dc == "power")
-            or (
-                eid.startswith("switch.")
-                and plat in _PLUG_PLATFORMS
-                and dc in {"outlet", "switch", ""}
+        is_valid_switch_plug = (
+            eid.startswith("switch.")
+            and plat in _PLUG_PLATFORMS
+            and dc in {"outlet", "switch", ""}
+            and item["entity_category"] not in EXCLUDED_ENTITY_CATEGORIES
+            and not _contains_any_keyword(
+                (eid, item.get("original_name"), item.get("device_name")),
+                EXCLUDED_SYSTEM_KEYWORDS,
             )
         )
-        if did and is_primary_plug:
+        if did and (_is_valid_power_sensor(item) or is_valid_switch_plug):
             plug_device_ids.add(did)
 
     csi_sensors: list[dict[str, Any]] = []
@@ -559,7 +711,7 @@ async def async_discover_ha_context(
         unique_id = item["unique_id"]
         attrs_map = item["attributes"]
 
-        if entity_id.startswith("binary_sensor.") and device_class in DOOR_DEVICE_CLASSES:
+        if _is_valid_door_sensor(item):
             door_sensors.append(
                 {
                     "entity_id": entity_id,
@@ -573,7 +725,7 @@ async def async_discover_ha_context(
             entity_floors[entity_id] = floor_id
             continue
 
-        if entity_id.startswith("sensor.") and device_class == "power":
+        if _is_valid_power_sensor(item):
             power_sensors.append(
                 {"entity_id": entity_id, "area_id": area_id, "floor_id": floor_id}
             )
@@ -588,8 +740,16 @@ async def async_discover_ha_context(
             )
             continue
 
-        if entity_id.startswith("sensor.") and device_class in PLUG_SENSOR_DEVICE_CLASSES and (
-            platform in _PLUG_PLATFORMS or (device_id and device_id in plug_device_ids)
+        if (
+            entity_id.startswith("sensor.")
+            and device_class in {"current", "energy"}
+            and device_id
+            and device_id in plug_device_ids
+            and item["entity_category"] not in EXCLUDED_ENTITY_CATEGORIES
+            and not _contains_any_keyword(
+                (entity_id, unique_id, item.get("original_name"), device_name),
+                EXCLUDED_SYSTEM_KEYWORDS,
+            )
         ):
             _add_plug_entity(
                 entity_id=entity_id,
@@ -606,6 +766,11 @@ async def async_discover_ha_context(
             entity_id.startswith("switch.")
             and platform in _PLUG_PLATFORMS
             and device_class in {"outlet", "switch", ""}
+            and item["entity_category"] not in EXCLUDED_ENTITY_CATEGORIES
+            and not _contains_any_keyword(
+                (entity_id, unique_id, item.get("original_name"), device_name),
+                EXCLUDED_SYSTEM_KEYWORDS,
+            )
         ):
             _add_plug_entity(
                 entity_id=entity_id,
@@ -618,10 +783,7 @@ async def async_discover_ha_context(
             )
             continue
 
-        if entity_id.startswith("sensor.") and (
-            platform == "esphome"
-            or _matches_csi_keywords(entity_id, unique_id, attrs_map)
-        ):
+        if _is_valid_csi_sensor(item):
             csi_sensors.append(
                 {"entity_id": entity_id, "area_id": area_id, "floor_id": floor_id}
             )

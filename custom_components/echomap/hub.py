@@ -299,6 +299,59 @@ async def _default_http_post(url: str, payload: Mapping[str, Any]) -> dict[str, 
     return await asyncio.to_thread(_do_post)
 
 
+def _parse_finite_float(raw_value: Any) -> float | None:
+    """Parse a finite numeric value, rejecting empty, unknown, unavailable, and text."""
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    if isinstance(raw_value, (int, float)):
+        val = float(raw_value)
+        return val if math.isfinite(val) else None
+    text = str(raw_value).strip()
+    if not text or text.lower() in {"unknown", "unavailable", "none", "nan", "inf", "-inf"}:
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _sanitize_ingest_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Filter out non-numeric CSI/power samples before forwarding to POST /ingest."""
+    sanitized = dict(payload)
+    if "csi_samples" in sanitized:
+        raw_csi = sanitized["csi_samples"]
+        if isinstance(raw_csi, Mapping):
+            clean_csi: dict[str, float] = {}
+            for k, v in raw_csi.items():
+                parsed = _parse_finite_float(v)
+                if parsed is not None:
+                    clean_csi[str(k)] = parsed
+            if clean_csi:
+                sanitized["csi_samples"] = clean_csi
+            else:
+                sanitized.pop("csi_samples", None)
+    if "plug_states" in sanitized:
+        raw_plugs = sanitized["plug_states"]
+        if isinstance(raw_plugs, list):
+            clean_plugs: list[dict[str, Any]] = []
+            for item in raw_plugs:
+                if not isinstance(item, Mapping):
+                    continue
+                entry = dict(item)
+                if "power_w" in entry:
+                    parsed = _parse_finite_float(entry["power_w"])
+                    if parsed is None:
+                        continue
+                    entry["power_w"] = parsed
+                clean_plugs.append(entry)
+            if clean_plugs:
+                sanitized["plug_states"] = clean_plugs
+            else:
+                sanitized.pop("plug_states", None)
+    return sanitized
+
+
 def _resolve_default_storage_path(hass: Any) -> Path | None:
     config = getattr(hass, "config", None)
     path_fn = getattr(config, "path", None)
@@ -765,8 +818,11 @@ class EchoMapHub:
         """Push live sensor/topology observations to POST /ingest without raising on network loss."""
         if not isinstance(payload, Mapping) or not payload:
             return None
+        sanitized = _sanitize_ingest_payload(payload)
+        if not sanitized:
+            return None
         try:
-            resp = await self._http_post(f"{self._engine_url}/ingest", dict(payload))
+            resp = await self._http_post(f"{self._engine_url}/ingest", sanitized)
             if not self._engine_connected:
                 self._engine_connected = True
                 if self._engine_mode == "offline":
@@ -1007,10 +1063,17 @@ class EchoMapHub:
                     )
                     area_id = self.get_entity_area(str(eid)) or attr_area or "default"
                     floor_id = self.get_entity_floor(str(eid))
-                    try:
-                        power_w = float(raw_state)
-                    except ValueError:
-                        power_w = 20.0 if low_state in {"on", "true", "1"} else 0.0
+                    power_w = _parse_finite_float(raw_state)
+                    if power_w is None:
+                        if str(eid).startswith("switch."):
+                            if low_state in {"on", "true", "1"}:
+                                power_w = 20.0
+                            elif low_state in {"off", "false", "0"}:
+                                power_w = 0.0
+                            else:
+                                continue
+                        else:
+                            continue
                     plug_item: dict[str, Any] = {
                         "entity_id": str(eid),
                         "area_id": area_id,
@@ -1024,11 +1087,9 @@ class EchoMapHub:
                 state_obj = get_state(eid)
                 if state_obj is None:
                     continue
-                raw_state = str(getattr(state_obj, "state", "") or "").strip()
-                try:
-                    csi_samples[str(eid)] = float(raw_state)
-                except ValueError:
-                    continue
+                parsed_csi = _parse_finite_float(getattr(state_obj, "state", None))
+                if parsed_csi is not None:
+                    csi_samples[str(eid)] = parsed_csi
 
             if door_events:
                 payload["door_events"] = door_events
