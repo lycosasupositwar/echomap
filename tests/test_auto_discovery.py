@@ -1291,12 +1291,17 @@ def test_nspanel_and_diagnostic_entities_filtered_out(
 
 
 
-def test_device_registry_area_inheritance_and_nspanel_temperature_rejected() -> None:
+def test_device_registry_area_inheritance_and_nspanel_temperature_rejected(monkeypatch) -> None:
     from types import SimpleNamespace
+    import custom_components.echomap.discovery as disc
 
     area_reg = _FakeAreaRegistry([("salon", "Salon")])
     area_reg._areas["salon"].floor_id = "rdc"
-    dev_reg = _FakeDeviceRegistry({"dev_esp": SimpleNamespace(id="dev_esp", name="ESP32 Salon", area_id="salon", floor_id=None)})
+    dev_reg = SimpleNamespace(
+        async_get=lambda did: SimpleNamespace(id="dev_esp", name="ESP32 Salon", area_id="salon", floor_id=None)
+        if did == "dev_esp"
+        else None
+    )
     ent_reg = _FakeEntityRegistry(
         [
             SimpleNamespace(
@@ -1322,11 +1327,87 @@ def test_device_registry_area_inheritance_and_nspanel_temperature_rejected() -> 
             _FakeState("sensor.nspanel_temperature", "22.5", {"unit_of_measurement": "°C"}),
         ]
     )
-    from custom_components.echomap.discovery import discover_ha_context
+    monkeypatch.setattr(disc, "er", SimpleNamespace(async_get=lambda _h: ent_reg))
+    monkeypatch.setattr(disc, "ar", SimpleNamespace(async_get=lambda _h: area_reg))
+    monkeypatch.setattr(disc, "dr", SimpleNamespace(async_get=lambda _h: dev_reg))
 
-    ctx = discover_ha_context(SimpleNamespace(states=states), ent_reg, area_reg, dev_reg)
-    assert ctx["csi_sensors"] == ["sensor.esp32_salon_csi_variance"]
+    ctx = asyncio.run(disc.async_discover_ha_context(SimpleNamespace(states=states)))
+    assert [c["entity_id"] for c in ctx["csi_sensors"]] == ["sensor.esp32_salon_csi_variance"]
     csi_nodes = [n for n in ctx["nodes"] if n["entity_id"] == "sensor.esp32_salon_csi_variance"]
     assert len(csi_nodes) == 1
     assert csi_nodes[0]["area_id"] == "salon"
     assert csi_nodes[0]["floor_id"] == "rdc"
+
+
+def test_zigbee2mqtt_bridge_and_stale_nspanel_layout_overrides_scrubbed(monkeypatch) -> None:
+    from types import SimpleNamespace
+    import custom_components.echomap.discovery as disc
+    from echomap_engine.engine import LiveIngestionPipeline
+
+    area_reg = _FakeAreaRegistry([("salon", "Salon")])
+    area_reg._areas["salon"].floor_id = "rdc"
+    dev_reg = SimpleNamespace(
+        async_get=lambda did: {
+            "dev_bridge": SimpleNamespace(id="dev_bridge", name="Zigbee2MQTT Bridge", area_id=None, floor_id=None),
+            "dev_plug": SimpleNamespace(id="dev_plug", name="Prise Salon", area_id="salon", floor_id=None),
+        }.get(did)
+    )
+    ent_reg = _FakeEntityRegistry(
+        [
+            SimpleNamespace(
+                entity_id="switch.zigbee2mqtt_bridge_permit_join",
+                platform="mqtt",
+                device_id="dev_bridge",
+                area_id=None,
+                device_class="",
+            ),
+            SimpleNamespace(
+                entity_id="sensor.prise_salon_power",
+                platform="mqtt",
+                device_id="dev_plug",
+                area_id=None,
+                device_class="power",
+                unit_of_measurement="W",
+            ),
+        ]
+    )
+    states = _FakeStatesManager(
+        [
+            _FakeState("switch.zigbee2mqtt_bridge_permit_join", "off"),
+            _FakeState("sensor.prise_salon_power", "42.0", {"unit_of_measurement": "W", "device_class": "power"}),
+        ]
+    )
+    monkeypatch.setattr(disc, "er", SimpleNamespace(async_get=lambda _h: ent_reg))
+    monkeypatch.setattr(disc, "ar", SimpleNamespace(async_get=lambda _h: area_reg))
+    monkeypatch.setattr(disc, "dr", SimpleNamespace(async_get=lambda _h: dev_reg))
+
+    ctx = asyncio.run(disc.async_discover_ha_context(SimpleNamespace(states=states)))
+    node_ids = [n["id"] for n in ctx["nodes"]]
+    assert node_ids == ["Prise Salon"]
+
+    pipeline = LiveIngestionPipeline()
+    pipeline.set_layout_overrides(
+        {
+            "node_positions": {
+                "sensor.nspanel_temperature": {"x": 1.0, "y": 1.0},
+                "Zigbee2MQTT Bridge": {"x": 2.0, "y": 2.0},
+                "Prise Salon": {"x": 3.0, "y": 2.0},
+            },
+            "node_floor_overrides": {
+                "sensor.nspanel_blueprint": "rdc",
+                "Zigbee2MQTT Bridge": "rdc",
+            },
+        }
+    )
+    snap = pipeline.ingest(
+        {
+            "rooms": [{"area_id": "salon", "name": "Salon", "floor_id": "rdc"}],
+            "nodes": [
+                {"id": "Prise Salon", "entity_id": "sensor.prise_salon_power", "area_id": "salon", "floor_id": "rdc", "kind": "plug"},
+                {"id": "sensor.nspanel_rssi", "entity_id": "sensor.nspanel_rssi", "kind": "csi"},
+                {"id": "Zigbee2MQTT Bridge", "entity_id": "switch.zigbee2mqtt_bridge_permit_join", "kind": "plug"},
+            ],
+        }
+    )
+    snap_node_ids = [n["id"] for n in snap["nodes"]]
+    assert snap_node_ids == ["Prise Salon"]
