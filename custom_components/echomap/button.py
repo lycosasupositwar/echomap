@@ -8,10 +8,12 @@ try:
     from homeassistant.components.button import ButtonEntity
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.device_registry import DeviceInfo
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 except ImportError:  # pragma: no cover - lightweight fallback for unit tests
     ConfigEntry = Any  # type: ignore[misc,assignment]
     HomeAssistant = Any  # type: ignore[misc,assignment]
+    DeviceInfo = dict  # type: ignore[misc,assignment]
     AddEntitiesCallback = Callable[[list[Any]], None]  # type: ignore[misc,assignment]
 
     class ButtonEntity:  # type: ignore[no-redef]
@@ -40,6 +42,14 @@ class EchoMapCalibrateButton(ButtonEntity):
     @property
     def unique_id(self) -> str:
         return f"{self._entry_id}_calibrate"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name="EchoMap",
+            manufacturer="EchoMap",
+        )
 
     @property
     def name(self) -> str:

@@ -11,10 +11,12 @@ try:
     )
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant, callback
+    from homeassistant.helpers.device_registry import DeviceInfo
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 except ImportError:  # pragma: no cover - lightweight fallback for unit tests
     ConfigEntry = Any  # type: ignore[misc,assignment]
     HomeAssistant = Any  # type: ignore[misc,assignment]
+    DeviceInfo = dict  # type: ignore[misc,assignment]
     AddEntitiesCallback = Callable[[list[Any]], None]  # type: ignore[misc,assignment]
 
     def callback(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -54,6 +56,14 @@ class EchoMapRoomOccupancySensor(BinarySensorEntity):
     @property
     def unique_id(self) -> str:
         return f"{self._entry_id}_occupancy_{self._area_id}"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name="EchoMap",
+            manufacturer="EchoMap",
+        )
 
     @property
     def name(self) -> str:
@@ -102,11 +112,21 @@ def _resolve_hub_and_unsubs(
 
 
 def _collect_zone_names(
-    snapshot: Mapping[str, Any], configured_rooms: list[str]
+    snapshot: Mapping[str, Any],
+    configured_rooms: list[str],
+    discovered_rooms: Iterable[Mapping[str, Any]] = (),
 ) -> dict[str, str]:
     zone_names: dict[str, str] = {
         room_id: room_id for room_id in configured_rooms
     }
+    for room in discovered_rooms:
+        if not isinstance(room, Mapping):
+            continue
+        raw_area_id = room.get("area_id")
+        if raw_area_id:
+            area_id = str(raw_area_id).strip()
+            if area_id:
+                zone_names[area_id] = str(room.get("name") or area_id)
 
     rooms = snapshot.get("rooms", [])
     if isinstance(rooms, list):
@@ -161,17 +181,48 @@ async def async_setup_entry(
         if str(room).strip()
     ]
 
+    discovered_ctx = getattr(hub, "discovered_context", None)
+    initial_discovered_rooms: list[dict[str, str]] = []
+    if isinstance(discovered_ctx, Mapping):
+        for room in discovered_ctx.get("rooms", []) or []:
+            if isinstance(room, Mapping) and room.get("area_id"):
+                area_id = str(room["area_id"]).strip()
+                if area_id:
+                    initial_discovered_rooms.append(
+                        {"area_id": area_id, "name": str(room.get("name") or area_id)}
+                    )
+
     sensors: dict[str, EchoMapRoomOccupancySensor] = {}
-    if configured_rooms:
-        for room_id in configured_rooms:
-            sensors[room_id] = EchoMapRoomOccupancySensor(
-                entry.entry_id, room_id, room_id
-            )
-        async_add_entities(list(sensors.values()))
+    registered_unique_ids: set[str] = set()
+    initial_zones: dict[str, str] = {room_id: room_id for room_id in configured_rooms}
+    for room in initial_discovered_rooms:
+        initial_zones[room["area_id"]] = room["name"]
+
+    if initial_zones:
+        initial_entities: list[EchoMapRoomOccupancySensor] = []
+        for room_id, room_name in initial_zones.items():
+            sensor = EchoMapRoomOccupancySensor(entry.entry_id, room_id, room_name)
+            sensors[room_id] = sensor
+            if sensor.unique_id not in registered_unique_ids:
+                registered_unique_ids.add(sensor.unique_id)
+                initial_entities.append(sensor)
+        if initial_entities:
+            async_add_entities(initial_entities)
 
     @callback
     def _handle_snapshot(snapshot: Mapping[str, Any]) -> None:
-        zone_names = _collect_zone_names(snapshot, configured_rooms)
+        latest_ctx = getattr(hub, "discovered_context", None)
+        latest_discovered_rooms = (
+            latest_ctx.get("rooms", [])
+            if isinstance(latest_ctx, Mapping)
+            and isinstance(latest_ctx.get("rooms"), list)
+            else initial_discovered_rooms
+        )
+        zone_names = _collect_zone_names(
+            snapshot,
+            configured_rooms,
+            discovered_rooms=latest_discovered_rooms,
+        )
         occupants_by_zone: dict[str, list[str]] = {
             zone_id: [] for zone_id in zone_names
         }
@@ -202,7 +253,9 @@ async def async_setup_entry(
                     entry.entry_id, zone_id, zone_name, occupants
                 )
                 sensors[zone_id] = sensor
-                new_entities.append(sensor)
+                if sensor.unique_id not in registered_unique_ids:
+                    registered_unique_ids.add(sensor.unique_id)
+                    new_entities.append(sensor)
             else:
                 sensors[zone_id].update_occupancy(occupants, room_name=zone_name)
 

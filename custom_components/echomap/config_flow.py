@@ -102,11 +102,14 @@ except ImportError:  # pragma: no cover - lightweight fallback for unit tests
     config_entries = _FallbackConfigEntries()  # type: ignore[assignment]
 
 from .const import (
+    CONF_AUTO_DISCOVER,
     CONF_CSI_SENSORS,
     CONF_DETERMINISTIC_ENTITIES,
     CONF_ENGINE_URL,
+    CONF_EXCLUDED_ENTITIES,
     CONF_POLL_INTERVAL,
     CONF_ROOM_ENTITIES,
+    DEFAULT_AUTO_DISCOVER,
     DEFAULT_ENGINE_URL,
     DEFAULT_POLL_INTERVAL_SECONDS,
     DOMAIN,
@@ -184,6 +187,10 @@ def _build_options_schema(options: dict[str, Any], data: dict[str, Any]) -> Any:
         CONF_POLL_INTERVAL,
         data.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL_SECONDS),
     )
+    default_auto_discover = bool(
+        options.get(CONF_AUTO_DISCOVER, DEFAULT_AUTO_DISCOVER)
+    )
+    default_excluded = _normalize_entity_list(options.get(CONF_EXCLUDED_ENTITIES, []))
     default_rooms = _normalize_entity_list(options.get(CONF_ROOM_ENTITIES, []))
     default_det = _normalize_entity_list(options.get(CONF_DETERMINISTIC_ENTITIES, []))
     default_csi = _normalize_entity_list(options.get(CONF_CSI_SENSORS, []))
@@ -191,6 +198,8 @@ def _build_options_schema(options: dict[str, Any], data: dict[str, Any]) -> Any:
     if vol is None:
         return {
             CONF_POLL_INTERVAL: default_interval,
+            CONF_AUTO_DISCOVER: default_auto_discover,
+            CONF_EXCLUDED_ENTITIES: default_excluded,
             CONF_ROOM_ENTITIES: default_rooms,
             CONF_DETERMINISTIC_ENTITIES: default_det,
             CONF_CSI_SENSORS: default_csi,
@@ -202,6 +211,8 @@ def _build_options_schema(options: dict[str, Any], data: dict[str, Any]) -> Any:
             vol.Required(CONF_POLL_INTERVAL, default=default_interval): vol.Coerce(
                 float
             ),
+            vol.Optional(CONF_AUTO_DISCOVER, default=default_auto_discover): bool,
+            vol.Optional(CONF_EXCLUDED_ENTITIES, default=default_excluded): entity_sel,
             vol.Optional(CONF_ROOM_ENTITIES, default=default_rooms): entity_sel,
             vol.Optional(
                 CONF_DETERMINISTIC_ENTITIES, default=default_det
@@ -296,6 +307,12 @@ class EchoMapOptionsFlow(config_entries.OptionsFlow):
                     title="",
                     data={
                         CONF_POLL_INTERVAL: poll_interval,
+                        CONF_AUTO_DISCOVER: bool(
+                            user_input.get(CONF_AUTO_DISCOVER, DEFAULT_AUTO_DISCOVER)
+                        ),
+                        CONF_EXCLUDED_ENTITIES: _normalize_entity_list(
+                            user_input.get(CONF_EXCLUDED_ENTITIES)
+                        ),
                         CONF_ROOM_ENTITIES: _normalize_entity_list(
                             user_input.get(CONF_ROOM_ENTITIES)
                         ),

@@ -8,16 +8,18 @@ import logging
 import math
 from pathlib import Path
 import time
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 from urllib import error as urllib_error, request as urllib_request
 
 from .const import (
     DEFAULT_AUTO_CALIBRATION_COOLDOWN_SECONDS,
+    DEFAULT_DISCOVERY_DEBOUNCE_SECONDS,
     DEFAULT_ENGINE_URL,
     DEFAULT_LQI_POLL_INTERVAL,
     DEFAULT_POLL_INTERVAL_SECONDS,
     EVENT_ZONE_CROSSED,
 )
+from .discovery import async_discover_ha_context, merge_discovery_with_options
 
 _LOGGER = logging.getLogger(__name__)
 _LAYOUT_KEYS = ("inferred_walls", "nodes", "rooms", "bounds")
@@ -127,6 +129,21 @@ class EchoMapHub:
         self._last_auto_calibration_ts: float | None = None
         self._person_states: dict[str, str] = {}
         self._person_listener_unsub: Callable[[], None] | None = None
+        self._discovered_context: dict[str, Any] = {}
+        self._entity_areas: dict[str, str] = {}
+        self._registry_unsubs: list[Callable[[], None]] = []
+        self._rediscover_task: asyncio.Task[None] | None = None
+
+    @property
+    def discovered_context(self) -> dict[str, Any]:
+        """Return the latest merged HA discovery context."""
+        return dict(self._discovered_context)
+
+    def get_entity_area(self, entity_id: str) -> str | None:
+        """Return the discovered HA area_id associated with an entity_id, if known."""
+        if not entity_id:
+            return None
+        return self._entity_areas.get(str(entity_id).strip())
 
     @property
     def engine_url(self) -> str:
@@ -468,10 +485,190 @@ class EchoMapHub:
         self._person_listener_unsub = unsub if callable(unsub) else None
         return unsub if callable(unsub) else (lambda: None)
 
+    def build_context_ingest_payload(self) -> dict[str, Any]:
+        """Build initial rooms + current sensor states payload for POST /ingest."""
+        ctx = self._discovered_context
+        if not ctx:
+            return {}
+
+        payload: dict[str, Any] = {}
+        rooms = ctx.get("rooms", [])
+        if isinstance(rooms, list) and rooms:
+            payload["rooms"] = [dict(r) for r in rooms if isinstance(r, Mapping)]
+
+        states = getattr(self._hass, "states", None)
+        get_state = getattr(states, "get", None)
+        if callable(get_state):
+            door_events: list[dict[str, Any]] = []
+            plug_states: list[dict[str, Any]] = []
+            csi_samples: dict[str, float] = {}
+
+            for eid in ctx.get("deterministic_entities", []):
+                state_obj = get_state(eid)
+                if state_obj is None:
+                    continue
+                raw_state = str(getattr(state_obj, "state", "") or "").strip()
+                low_state = raw_state.lower()
+                if low_state in {"", "unknown", "unavailable"}:
+                    continue
+                if str(eid).startswith("binary_sensor."):
+                    door_item: dict[str, Any] = {
+                        "door_id": str(eid),
+                        "is_open": low_state in {"on", "open", "true", "1"},
+                    }
+                    area_id = self.get_entity_area(str(eid))
+                    if area_id:
+                        door_item["area_id"] = area_id
+                    door_events.append(door_item)
+                else:
+                    attrs = getattr(state_obj, "attributes", None)
+                    attr_area = (
+                        str(attrs.get("area_id")).strip()
+                        if isinstance(attrs, Mapping) and attrs.get("area_id")
+                        else None
+                    )
+                    area_id = self.get_entity_area(str(eid)) or attr_area or "default"
+                    try:
+                        power_w = float(raw_state)
+                    except ValueError:
+                        power_w = 20.0 if low_state in {"on", "true", "1"} else 0.0
+                    plug_states.append(
+                        {
+                            "entity_id": str(eid),
+                            "area_id": area_id,
+                            "power_w": power_w,
+                        }
+                    )
+
+            for eid in ctx.get("csi_sensors", []):
+                state_obj = get_state(eid)
+                if state_obj is None:
+                    continue
+                raw_state = str(getattr(state_obj, "state", "") or "").strip()
+                try:
+                    csi_samples[str(eid)] = float(raw_state)
+                except ValueError:
+                    continue
+
+            if door_events:
+                payload["door_events"] = door_events
+            if plug_states:
+                payload["plug_states"] = plug_states
+            if csi_samples:
+                payload["csi_samples"] = csi_samples
+
+        return payload
+
+    async def async_refresh_discovery(
+        self,
+        *,
+        auto_discover: bool = True,
+        excluded_entities: Iterable[str] | None = None,
+        manual_rooms: Iterable[str] = (),
+        manual_deterministic: Iterable[str] = (),
+        manual_csi: Iterable[str] = (),
+        on_updated: Callable[[dict[str, Any]], Any] | None = None,
+        push_to_engine: bool = True,
+    ) -> dict[str, Any]:
+        """Discover HA context, merge with options, notify callbacks, and push to engine."""
+        discovered = (
+            await async_discover_ha_context(
+                self._hass, excluded_entities=excluded_entities
+            )
+            if auto_discover
+            else {}
+        )
+        merged = merge_discovery_with_options(
+            discovered,
+            auto_discover=auto_discover,
+            excluded_entities=excluded_entities,
+            manual_rooms=manual_rooms,
+            manual_deterministic=manual_deterministic,
+            manual_csi=manual_csi,
+        )
+        self._discovered_context = merged
+        self._entity_areas = dict(merged.get("entity_areas", {}))
+
+        if callable(on_updated):
+            on_updated(merged)
+
+        if push_to_engine:
+            payload = self.build_context_ingest_payload()
+            if payload:
+                await self.async_push_ingest(payload)
+
+        return merged
+
+    def attach_registry_listeners(
+        self,
+        refresh_coro_factory: Callable[[], Awaitable[Any]],
+        *,
+        debounce_s: float = DEFAULT_DISCOVERY_DEBOUNCE_SECONDS,
+    ) -> Callable[[], None]:
+        """Listen to entity/area registry updates with debounce and trigger rediscovery."""
+        bus = getattr(self._hass, "bus", None)
+        async_listen = getattr(bus, "async_listen", None)
+        if not callable(async_listen):
+            return lambda: None
+
+        delay = max(0.0, float(debounce_s))
+
+        def _on_registry_event(_event: Any) -> None:
+            if self._rediscover_task is not None and not self._rediscover_task.done():
+                self._rediscover_task.cancel()
+
+            async def _debounced_refresh() -> None:
+                try:
+                    if delay > 0.0:
+                        await asyncio.sleep(delay)
+                    await refresh_coro_factory()
+                except asyncio.CancelledError:
+                    return
+                except Exception as err:  # pragma: no cover - defensive guard
+                    _LOGGER.debug("Registry rediscovery failed: %s", err)
+
+            try:
+                loop = asyncio.get_running_loop()
+                self._rediscover_task = loop.create_task(_debounced_refresh())
+            except RuntimeError:  # pragma: no cover
+                pass
+
+        unsub_entity = async_listen("entity_registry_updated", _on_registry_event)
+        unsub_area = async_listen("area_registry_updated", _on_registry_event)
+        local_unsubs = [u for u in (unsub_entity, unsub_area) if callable(u)]
+        self._registry_unsubs.extend(local_unsubs)
+
+        def _unsub_all() -> None:
+            if self._rediscover_task is not None and not self._rediscover_task.done():
+                self._rediscover_task.cancel()
+                self._rediscover_task = None
+            for unsub in local_unsubs:
+                try:
+                    unsub()
+                except Exception:  # pragma: no cover
+                    pass
+                if unsub in self._registry_unsubs:
+                    self._registry_unsubs.remove(unsub)
+
+        return _unsub_all
+
     async def async_stop(self, *_args: Any) -> None:
         """Stop background polling and clear active subscribers."""
         self._subscribers.clear()
         self._target_areas.clear()
+        if self._rediscover_task is not None:
+            self._rediscover_task.cancel()
+            try:
+                await self._rediscover_task
+            except asyncio.CancelledError:
+                pass
+            self._rediscover_task = None
+        for unsub in list(self._registry_unsubs):
+            try:
+                unsub()
+            except Exception:  # pragma: no cover
+                pass
+        self._registry_unsubs.clear()
         if callable(self._person_listener_unsub):
             try:
                 self._person_listener_unsub()

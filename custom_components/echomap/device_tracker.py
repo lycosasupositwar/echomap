@@ -8,10 +8,12 @@ try:
     from homeassistant.components.device_tracker import SourceType, TrackerEntity
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant, callback
+    from homeassistant.helpers.device_registry import DeviceInfo
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 except ImportError:  # pragma: no cover - lightweight fallback for unit tests
     ConfigEntry = Any  # type: ignore[misc,assignment]
     HomeAssistant = Any  # type: ignore[misc,assignment]
+    DeviceInfo = dict  # type: ignore[misc,assignment]
     AddEntitiesCallback = Callable[[list[Any]], None]  # type: ignore[misc,assignment]
 
     def callback(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -64,6 +66,14 @@ class EchoMapTargetTracker(TrackerEntity):
     @property
     def unique_id(self) -> str:
         return f"{self._entry_id}_tracker_{self._target_id}"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name="EchoMap",
+            manufacturer="EchoMap",
+        )
 
     @property
     def name(self) -> str:
@@ -137,6 +147,7 @@ async def async_setup_entry(
         return
 
     trackers: dict[str, EchoMapTargetTracker] = {}
+    registered_unique_ids: set[str] = set()
 
     @callback
     def _handle_snapshot(snapshot: Mapping[str, Any]) -> None:
@@ -158,7 +169,9 @@ async def async_setup_entry(
             if target_id not in trackers:
                 tracker = EchoMapTargetTracker(entry.entry_id, target_id, target)
                 trackers[target_id] = tracker
-                new_entities.append(tracker)
+                if tracker.unique_id not in registered_unique_ids:
+                    registered_unique_ids.add(tracker.unique_id)
+                    new_entities.append(tracker)
             else:
                 trackers[target_id].update_from_target(target)
 
