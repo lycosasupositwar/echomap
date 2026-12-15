@@ -11,6 +11,7 @@ import pytest
 
 from custom_components.echomap import async_setup_entry, async_unload_entry, discovery
 from custom_components.echomap.binary_sensor import (
+    EchoMapEngineConnectedBinarySensor,
     EchoMapRoomOccupancySensor,
     async_setup_entry as async_setup_binary_sensors,
 )
@@ -27,6 +28,7 @@ from custom_components.echomap.const import (
     DATA_ENTRIES,
     DATA_HUB,
     DOMAIN,
+    PLATFORMS,
 )
 from custom_components.echomap.device_tracker import (
     EchoMapTargetTracker,
@@ -34,9 +36,18 @@ from custom_components.echomap.device_tracker import (
 )
 from custom_components.echomap.discovery import (
     async_discover_ha_context,
+    deduplicate_nodes_with_zigbee,
     merge_discovery_with_options,
 )
 from custom_components.echomap.hub import EchoMapHub
+from custom_components.echomap.sensor import (
+    EchoMapDoorsCountSensor,
+    EchoMapEngineModeSensor,
+    EchoMapNodesCountSensor,
+    EchoMapUnassignedNodesCountSensor,
+    async_setup_entry as async_setup_sensors,
+)
+from custom_components.echomap.zigbee_topology import TopologySnapshot, ZigbeeLink, ZigbeeNode
 from echomap_engine.server import EchoMapEngineServer
 
 
@@ -438,15 +449,24 @@ def test_dynamic_hot_entity_creation_and_shared_device_info(tmp_path: Path) -> N
         }
 
         added_trackers: list[EchoMapTargetTracker] = []
-        added_sensors: list[EchoMapRoomOccupancySensor] = []
+        added_sensors: list[Any] = []
+        added_diag_sensors: list[Any] = []
 
         await async_setup_device_trackers(hass, entry, added_trackers.extend)
         await async_setup_binary_sensors(hass, entry, added_sensors.extend)
+        await async_setup_sensors(hass, entry, added_diag_sensors.extend)
 
-        # Empty snapshot on startup adds no entities and does not fail.
+        # Empty snapshot on startup adds no occupancy/tracker entities; diagnostic connectivity sensor is created immediately.
+        assert added_trackers == []
+        assert [s.unique_id for s in added_sensors] == [
+            "entry_hot_1_echomap_engine_connected"
+        ]
+        assert len(added_diag_sensors) == 4
         hub.ingest_snapshot({"timestamp": 1.0, "rooms": [], "targets": []})
         assert added_trackers == []
-        assert added_sensors == []
+        assert [s.unique_id for s in added_sensors] == [
+            "entry_hot_1_echomap_engine_connected"
+        ]
 
         # First real snapshot arrives later: hot-adds person_1 and salon.
         hub.ingest_snapshot(
@@ -459,7 +479,12 @@ def test_dynamic_hot_entity_creation_and_shared_device_info(tmp_path: Path) -> N
             }
         )
         assert [t.unique_id for t in added_trackers] == ["entry_hot_1_tracker_person_1"]
-        assert [s.unique_id for s in added_sensors] == ["entry_hot_1_occupancy_salon"]
+        occ_uids = [
+            s.unique_id
+            for s in added_sensors
+            if isinstance(s, EchoMapRoomOccupancySensor)
+        ]
+        assert occ_uids == ["entry_hot_1_occupancy_salon"]
 
         # Second snapshot adds person_2 + cuisine_ilot without duplicating person_1/salon.
         hub.ingest_snapshot(
@@ -479,7 +504,11 @@ def test_dynamic_hot_entity_creation_and_shared_device_info(tmp_path: Path) -> N
             }
         )
         tracker_uids = [t.unique_id for t in added_trackers]
-        sensor_uids = [s.unique_id for s in added_sensors]
+        sensor_uids = [
+            s.unique_id
+            for s in added_sensors
+            if isinstance(s, EchoMapRoomOccupancySensor)
+        ]
         assert tracker_uids == [
             "entry_hot_1_tracker_person_1",
             "entry_hot_1_tracker_person_2",
@@ -492,7 +521,7 @@ def test_dynamic_hot_entity_creation_and_shared_device_info(tmp_path: Path) -> N
         }
         assert len(sensor_uids) == len(set(sensor_uids))
 
-        # Shared DeviceInfo across all 3 platforms.
+        # Shared DeviceInfo across all 4 platforms.
         expected_device_info = {
             "identifiers": {(DOMAIN, "entry_hot_1")},
             "name": "EchoMap",
@@ -501,7 +530,463 @@ def test_dynamic_hot_entity_creation_and_shared_device_info(tmp_path: Path) -> N
         btn = EchoMapCalibrateButton("entry_hot_1", hub)
         assert dict(added_trackers[0].device_info) == expected_device_info
         assert dict(added_sensors[0].device_info) == expected_device_info
+        assert dict(added_sensors[1].device_info) == expected_device_info
         assert dict(btn.device_info) == expected_device_info
+        for diag_sensor in added_diag_sensors:
+            assert dict(diag_sensor.device_info) == expected_device_info
+
+        await hub.async_stop()
+
+    asyncio.run(_run())
+
+
+def test_zigbee_plug_grouping_by_device_name_and_z2m_deduplication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _run() -> None:
+        area_reg = _FakeAreaRegistry([("salon", "Salon"), ("buanderie", "Buanderie")])
+        device_reg = types.SimpleNamespace(
+            devices={
+                "dev_buanderie": types.SimpleNamespace(
+                    id="dev_buanderie",
+                    name="Prise_Buanderie",
+                    name_by_user=None,
+                    area_id=None,
+                    floor_id=None,
+                ),
+                "dev_elena": types.SimpleNamespace(
+                    id="dev_elena",
+                    name="Smart Plug Elena",
+                    name_by_user="prise_elena",
+                    area_id=None,
+                    floor_id=None,
+                ),
+                "dev_entree": types.SimpleNamespace(
+                    id="dev_entree",
+                    name="Prise_Entree",
+                    name_by_user=None,
+                    area_id=None,
+                    floor_id=None,
+                ),
+                "dev_garage": types.SimpleNamespace(
+                    id="dev_garage",
+                    name="Prise_porte_garage",
+                    name_by_user=None,
+                    area_id=None,
+                    floor_id=None,
+                ),
+                "dev_tele": types.SimpleNamespace(
+                    id="dev_tele",
+                    name="Prise_télé",
+                    name_by_user=None,
+                    area_id="salon",
+                    floor_id="rdc",
+                ),
+            },
+            async_get=lambda did: device_reg.devices.get(did),
+        )
+        entity_entries = [
+            # Multi-entity plug grouped under Prise_Buanderie
+            types.SimpleNamespace(
+                entity_id="sensor.prise_buanderie_power",
+                platform="mqtt",
+                area_id=None,
+                device_id="dev_buanderie",
+                device_class="power",
+                original_device_class=None,
+                unique_id="z2m_buanderie_power",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="sensor.prise_buanderie_current",
+                platform="mqtt",
+                area_id=None,
+                device_id="dev_buanderie",
+                device_class="current",
+                original_device_class=None,
+                unique_id="z2m_buanderie_current",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="sensor.prise_buanderie_energy",
+                platform="mqtt",
+                area_id=None,
+                device_id="dev_buanderie",
+                device_class="energy",
+                original_device_class=None,
+                unique_id="z2m_buanderie_energy",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="switch.prise_buanderie",
+                platform="mqtt",
+                area_id=None,
+                device_id="dev_buanderie",
+                device_class="outlet",
+                original_device_class=None,
+                unique_id="z2m_buanderie_switch",
+                disabled_by=None,
+            ),
+            # Plug with name_by_user override
+            types.SimpleNamespace(
+                entity_id="sensor.plug_x_power",
+                platform="mqtt",
+                area_id=None,
+                device_id="dev_elena",
+                device_class="power",
+                original_device_class=None,
+                unique_id="z2m_elena_power",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="switch.plug_x",
+                platform="mqtt",
+                area_id=None,
+                device_id="dev_elena",
+                device_class="outlet",
+                original_device_class=None,
+                unique_id="z2m_elena_switch",
+                disabled_by=None,
+            ),
+            # Other named Zigbee plugs without floor
+            types.SimpleNamespace(
+                entity_id="switch.prise_entree",
+                platform="zigbee2mqtt",
+                area_id=None,
+                device_id="dev_entree",
+                device_class="outlet",
+                original_device_class=None,
+                unique_id="z2m_entree_switch",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="sensor.prise_porte_garage_power",
+                platform="mqtt",
+                area_id=None,
+                device_id="dev_garage",
+                device_class="power",
+                original_device_class=None,
+                unique_id="z2m_garage_power",
+                disabled_by=None,
+            ),
+            # Assigned plug with accented device name
+            types.SimpleNamespace(
+                entity_id="sensor.prise_tele_power",
+                platform="mqtt",
+                area_id=None,
+                device_id="dev_tele",
+                device_class="power",
+                original_device_class=None,
+                unique_id="z2m_tele_power",
+                disabled_by=None,
+            ),
+            # Fallback cleaned entity name when device has no device_id
+            types.SimpleNamespace(
+                entity_id="sensor.prise_bureau_power",
+                platform="zha",
+                area_id=None,
+                device_id=None,
+                device_class="power",
+                original_device_class=None,
+                unique_id="zha_bureau_power",
+                disabled_by=None,
+            ),
+            types.SimpleNamespace(
+                entity_id="switch.prise_bureau",
+                platform="zha",
+                area_id=None,
+                device_id=None,
+                device_class="outlet",
+                original_device_class=None,
+                unique_id="zha_bureau_switch",
+                disabled_by=None,
+            ),
+        ]
+        entity_reg = _FakeEntityRegistry(entity_entries)
+
+        monkeypatch.setattr(discovery, "ar", types.SimpleNamespace(async_get=lambda _h: area_reg))
+        monkeypatch.setattr(discovery, "dr", types.SimpleNamespace(async_get=lambda _h: device_reg))
+        monkeypatch.setattr(discovery, "er", types.SimpleNamespace(async_get=lambda _h: entity_reg))
+        monkeypatch.setattr(discovery, "fr", None)
+
+        hass = types.SimpleNamespace(states=_FakeStatesManager())
+        result = await async_discover_ha_context(hass)
+
+        nodes_by_id = {n["id"]: n for n in result["nodes"]}
+        assert set(nodes_by_id.keys()) == {
+            "Prise_Buanderie",
+            "prise_elena",
+            "Prise_Entree",
+            "Prise_porte_garage",
+            "Prise_télé",
+            "prise_bureau",
+        }
+        assert "sensor.prise_buanderie_power" not in nodes_by_id
+        assert nodes_by_id["Prise_Buanderie"]["entity_id"] == "sensor.prise_buanderie_power"
+        assert nodes_by_id["Prise_Buanderie"]["entity_ids"] == [
+            "sensor.prise_buanderie_current",
+            "sensor.prise_buanderie_energy",
+            "sensor.prise_buanderie_power",
+            "switch.prise_buanderie",
+        ]
+        assert nodes_by_id["prise_bureau"]["entity_ids"] == [
+            "sensor.prise_bureau_power",
+            "switch.prise_bureau",
+        ]
+
+        # Case-insensitive deduplication with Zigbee2MQTT topology nodes
+        z2m_nodes = {
+            "0x00158d0001": ZigbeeNode(
+                ieee="0x00158d0001",
+                friendly_name="prise_buanderie",  # differs in case from Prise_Buanderie
+                device_type="Router",
+                source="zigbee2mqtt",
+            ),
+            "0x00158d0002": ZigbeeNode(
+                ieee="0x00158d0002",
+                friendly_name="PRISE_ELENA",  # differs in case from prise_elena
+                device_type="Router",
+                source="zigbee2mqtt",
+            ),
+            "0x00158d0003": ZigbeeNode(
+                ieee="0x00158d0003",
+                friendly_name="Prise_Veranda",  # new Z2M-only plug without HA floor
+                device_type="Router",
+                source="zigbee2mqtt",
+            ),
+        }
+        deduped = deduplicate_nodes_with_zigbee(result["nodes"], z2m_nodes)
+        deduped_ids = [n["id"] for n in deduped]
+        assert len(deduped_ids) == 7
+        assert set(deduped_ids) == {
+            "Prise_Buanderie",
+            "prise_elena",
+            "Prise_Entree",
+            "Prise_porte_garage",
+            "Prise_télé",
+            "prise_bureau",
+            "Prise_Veranda",
+        }
+        deduped_by_id = {n["id"]: n for n in deduped}
+        assert deduped_by_id["Prise_Buanderie"]["ieee"] == "0x00158d0001"
+        assert deduped_by_id["Prise_Veranda"]["floor_id"] is None
+
+        # Verify hub topology push integrates Z2M nodes without duplicating HA plugs
+        hub = EchoMapHub(hass, engine_url="http://127.0.0.1:8765")
+        await hub.async_refresh_discovery(auto_discover=True, push_to_engine=False)
+
+        class _FakeZ2MCollector:
+            async def async_collect(self, *, force: bool = False) -> TopologySnapshot:
+                return TopologySnapshot(
+                    nodes=z2m_nodes,
+                    links=[ZigbeeLink("0x00158d0001", "0x00158d0002", 180)],
+                    source="zigbee2mqtt",
+                )
+
+        await hub.async_push_topology(_FakeZ2MCollector())
+        hub_node_ids = [n["id"] for n in hub.discovered_context["nodes"]]
+        assert len(hub_node_ids) == 7
+        assert "Prise_Veranda" in hub_node_ids
+        unassigned = sorted(
+            n["id"] for n in hub.discovered_context["nodes"] if not n.get("floor_id")
+        )
+        assert unassigned == [
+            "Prise_Buanderie",
+            "Prise_Entree",
+            "Prise_Veranda",
+            "Prise_porte_garage",
+            "prise_bureau",
+            "prise_elena",
+        ]
+        await hub.async_stop()
+
+    asyncio.run(_run())
+
+
+def test_diagnostic_entities_and_engine_connectivity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _run() -> None:
+        assert "sensor" in PLATFORMS
+
+        area_reg = _FakeAreaRegistry([("salon", "Salon")])
+        device_reg = types.SimpleNamespace(
+            devices={
+                "dev_p1": types.SimpleNamespace(
+                    id="dev_p1",
+                    name="Prise_Buanderie",
+                    name_by_user=None,
+                    area_id=None,
+                    floor_id=None,
+                ),
+                "dev_p2": types.SimpleNamespace(
+                    id="dev_p2",
+                    name="Prise_Salon",
+                    name_by_user=None,
+                    area_id="salon",
+                    floor_id="rdc",
+                ),
+            },
+            async_get=lambda did: device_reg.devices.get(did),
+        )
+        entity_reg = _FakeEntityRegistry(
+            [
+                types.SimpleNamespace(
+                    entity_id="sensor.prise_buanderie_power",
+                    platform="mqtt",
+                    area_id=None,
+                    device_id="dev_p1",
+                    device_class="power",
+                    original_device_class=None,
+                    unique_id="p1",
+                    disabled_by=None,
+                ),
+                types.SimpleNamespace(
+                    entity_id="sensor.prise_salon_power",
+                    platform="mqtt",
+                    area_id=None,
+                    device_id="dev_p2",
+                    device_class="power",
+                    original_device_class=None,
+                    unique_id="p2",
+                    disabled_by=None,
+                ),
+                types.SimpleNamespace(
+                    entity_id="binary_sensor.porte_entree",
+                    platform="zha",
+                    area_id="salon",
+                    device_id=None,
+                    device_class="door",
+                    original_device_class=None,
+                    unique_id="d1",
+                    disabled_by=None,
+                ),
+                types.SimpleNamespace(
+                    entity_id="binary_sensor.fenetre_salon",
+                    platform="zha",
+                    area_id="salon",
+                    device_id=None,
+                    device_class="window",
+                    original_device_class=None,
+                    unique_id="d2",
+                    disabled_by=None,
+                ),
+            ]
+        )
+
+        monkeypatch.setattr(discovery, "ar", types.SimpleNamespace(async_get=lambda _h: area_reg))
+        monkeypatch.setattr(discovery, "dr", types.SimpleNamespace(async_get=lambda _h: device_reg))
+        monkeypatch.setattr(discovery, "er", types.SimpleNamespace(async_get=lambda _h: entity_reg))
+        monkeypatch.setattr(discovery, "fr", None)
+
+        hass = types.SimpleNamespace(
+            data={},
+            states=_FakeStatesManager(),
+            config=types.SimpleNamespace(path=lambda *parts: ""),
+        )
+        hub = EchoMapHub(
+            hass,
+            engine_url="http://127.0.0.1:8765",
+            layout_storage_path=tmp_path / "layout.json",
+        )
+        await hub.async_refresh_discovery(auto_discover=True, push_to_engine=False)
+
+        entry = types.SimpleNamespace(entry_id="diag_entry_1", options={})
+        hass.data[DOMAIN] = {
+            DATA_HUB: hub,
+            DATA_ENTRIES: {entry.entry_id: {"hub": hub, "unsubs": []}},
+        }
+
+        diag_sensors: list[Any] = []
+        diag_binary: list[Any] = []
+        await async_setup_sensors(hass, entry, diag_sensors.extend)
+        await async_setup_binary_sensors(hass, entry, diag_binary.extend)
+
+        by_uid = {s.unique_id: s for s in diag_sensors}
+        nodes_sensor: EchoMapNodesCountSensor = by_uid["diag_entry_1_echomap_nodes_count"]
+        doors_sensor: EchoMapDoorsCountSensor = by_uid["diag_entry_1_echomap_doors_count"]
+        unassigned_sensor: EchoMapUnassignedNodesCountSensor = by_uid[
+            "diag_entry_1_echomap_unassigned_nodes_count"
+        ]
+        mode_sensor: EchoMapEngineModeSensor = by_uid["diag_entry_1_echomap_engine_mode"]
+        connected_sensor = next(
+            b for b in diag_binary if isinstance(b, EchoMapEngineConnectedBinarySensor)
+        )
+
+        assert nodes_sensor.entity_category == "diagnostic"
+        assert doors_sensor.entity_category == "diagnostic"
+        assert unassigned_sensor.entity_category == "diagnostic"
+        assert mode_sensor.entity_category == "diagnostic"
+        assert connected_sensor.entity_category == "diagnostic"
+        assert connected_sensor.device_class == "connectivity"
+
+        assert nodes_sensor.native_value == 2
+        assert nodes_sensor.extra_state_attributes["nodes"] == [
+            "Prise_Buanderie",
+            "Prise_Salon",
+        ]
+        assert doors_sensor.native_value == 2
+        assert doors_sensor.extra_state_attributes["doors"] == [
+            "binary_sensor.fenetre_salon",
+            "binary_sensor.porte_entree",
+        ]
+        assert unassigned_sensor.native_value == 1
+        assert unassigned_sensor.extra_state_attributes["unassigned_nodes"] == [
+            "Prise_Buanderie"
+        ]
+
+        # Initially offline
+        assert connected_sensor.is_on is False
+        assert mode_sensor.native_value == "offline"
+
+        # Demo snapshot sets connected=True and mode=demo
+        hub.ingest_snapshot(
+            {
+                "timestamp": 1.0,
+                "mode": "demo",
+                "rooms": [],
+                "targets": [],
+                "unassigned_nodes": ["Prise_Buanderie", "prise_elena"],
+            }
+        )
+        assert connected_sensor.is_on is True
+        assert mode_sensor.native_value == "demo"
+        assert unassigned_sensor.native_value == 2
+        assert unassigned_sensor.extra_state_attributes["unassigned_nodes"] == [
+            "Prise_Buanderie",
+            "prise_elena",
+        ]
+
+        # Live snapshot sets mode=live
+        hub.ingest_snapshot(
+            {
+                "timestamp": 2.0,
+                "mode": "live",
+                "rooms": [],
+                "targets": [],
+            }
+        )
+        assert connected_sensor.is_on is True
+        assert mode_sensor.native_value == "live"
+
+        # Failed fetch marks engine disconnected and offline
+        async def _failing_get(_url: str) -> dict[str, Any]:
+            raise ConnectionRefusedError("engine down")
+
+        hub._http_get = _failing_get
+        with pytest.raises(ConnectionRefusedError):
+            await hub.async_fetch_snapshot()
+
+        assert connected_sensor.is_on is False
+        assert mode_sensor.native_value == "offline"
+
+        expected_device_info = {
+            "identifiers": {(DOMAIN, "diag_entry_1")},
+            "name": "EchoMap",
+            "manufacturer": "EchoMap",
+        }
+        for ent in [*diag_sensors, connected_sensor]:
+            assert dict(ent.device_info) == expected_device_info
 
         await hub.async_stop()
 

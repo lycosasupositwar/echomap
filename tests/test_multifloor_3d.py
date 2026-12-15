@@ -251,10 +251,10 @@ def test_floor_registry_discovery_and_ingest_payload(
         assert rooms_by_id["annexe"]["floor_id"] is None
 
         nodes_by_id = {n["id"]: n for n in discovered["nodes"]}
-        assert nodes_by_id["sensor.prise_cave_power"]["floor_id"] == "cave"
-        assert nodes_by_id["sensor.prise_rdc_power"]["floor_id"] == "rdc"
+        assert nodes_by_id["prise_cave"]["floor_id"] == "cave"
+        assert nodes_by_id["prise_rdc"]["floor_id"] == "rdc"
         assert nodes_by_id["sensor.esp_etage_csi_variance"]["floor_id"] == "etage_1"
-        assert nodes_by_id["sensor.prise_sans_etage_power"]["floor_id"] is None
+        assert nodes_by_id["prise_sans_etage"]["floor_id"] is None
 
         merged = merge_discovery_with_options(discovered, auto_discover=True)
         assert merged["floors"] == discovered["floors"]
@@ -280,8 +280,8 @@ def test_floor_registry_discovery_and_ingest_payload(
             assert len(pushed) == 1
             assert pushed[0]["floors"] == discovered["floors"]
             pushed_nodes = {n["id"]: n for n in pushed[0]["nodes"]}
-            assert pushed_nodes["sensor.prise_cave_power"]["floor_id"] == "cave"
-            assert pushed_nodes["sensor.prise_sans_etage_power"]["floor_id"] is None
+            assert pushed_nodes["prise_cave"]["floor_id"] == "cave"
+            assert pushed_nodes["prise_sans_etage"]["floor_id"] is None
             await hub.async_stop()
         finally:
             await server.stop()

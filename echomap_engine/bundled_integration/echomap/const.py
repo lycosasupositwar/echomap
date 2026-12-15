@@ -15,7 +15,7 @@ DEFAULT_AUTO_CALIBRATION_COOLDOWN_SECONDS = 3600.0
 DEFAULT_AUTO_DISCOVER = True
 DEFAULT_DISCOVERY_DEBOUNCE_SECONDS = 1.0
 
-PLATFORMS: tuple[str, ...] = ("device_tracker", "binary_sensor", "button")
+PLATFORMS: tuple[str, ...] = ("device_tracker", "binary_sensor", "sensor", "button")
 
 CONF_AUTO_DISCOVER = "auto_discover"
 CONF_CSI_SENSORS = "csi_sensors"

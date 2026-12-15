@@ -10,6 +10,7 @@ try:
         BinarySensorEntity,
     )
     from homeassistant.config_entries import ConfigEntry
+    from homeassistant.const import EntityCategory
     from homeassistant.core import HomeAssistant, callback
     from homeassistant.helpers.device_registry import DeviceInfo
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -26,6 +27,12 @@ except ImportError:  # pragma: no cover - lightweight fallback for unit tests
         """Fallback BinarySensorDeviceClass values."""
 
         OCCUPANCY = "occupancy"
+        CONNECTIVITY = "connectivity"
+
+    class EntityCategory:  # type: ignore[no-redef]
+        """Fallback EntityCategory values."""
+
+        DIAGNOSTIC = "diagnostic"
 
     class BinarySensorEntity:  # type: ignore[no-redef]
         """Fallback BinarySensorEntity for environments without Home Assistant."""
@@ -36,6 +43,58 @@ except ImportError:  # pragma: no cover - lightweight fallback for unit tests
             return None
 
 from .const import CONF_ROOM_ENTITIES, DATA_ENTRIES, DATA_HUB, DOMAIN
+
+
+class EchoMapEngineConnectedBinarySensor(BinarySensorEntity):
+    """Diagnostic connectivity binary sensor for the EchoMap engine Add-on."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "echomap_engine_connected"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, entry_id: str, hub: Any) -> None:
+        self._entry_id = entry_id
+        self._hub = hub
+
+    @property
+    def unique_id(self) -> str:
+        return f"{self._entry_id}_echomap_engine_connected"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name="EchoMap",
+            manufacturer="EchoMap",
+        )
+
+    @property
+    def device_class(self) -> str:
+        return BinarySensorDeviceClass.CONNECTIVITY
+
+    @property
+    def entity_category(self) -> str:
+        return EntityCategory.DIAGNOSTIC
+
+    @property
+    def should_poll(self) -> bool:
+        return False
+
+    @property
+    def is_on(self) -> bool:
+        return bool(getattr(self._hub, "engine_connected", False))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            "engine_url": getattr(self._hub, "engine_url", None),
+            "engine_mode": getattr(self._hub, "engine_mode", "offline"),
+        }
+
+    def refresh_state(self) -> None:
+        """Push updated connectivity state to Home Assistant if attached."""
+        if getattr(self, "hass", None) is not None:
+            self.async_write_ha_state()
 
 
 class EchoMapRoomOccupancySensor(BinarySensorEntity):
@@ -198,16 +257,29 @@ async def async_setup_entry(
     for room in initial_discovered_rooms:
         initial_zones[room["area_id"]] = room["name"]
 
-    if initial_zones:
-        initial_entities: list[EchoMapRoomOccupancySensor] = []
-        for room_id, room_name in initial_zones.items():
-            sensor = EchoMapRoomOccupancySensor(entry.entry_id, room_id, room_name)
-            sensors[room_id] = sensor
-            if sensor.unique_id not in registered_unique_ids:
-                registered_unique_ids.add(sensor.unique_id)
-                initial_entities.append(sensor)
-        if initial_entities:
-            async_add_entities(initial_entities)
+    engine_connected_sensor = EchoMapEngineConnectedBinarySensor(entry.entry_id, hub)
+    initial_entities: list[BinarySensorEntity] = [engine_connected_sensor]
+    registered_unique_ids.add(engine_connected_sensor.unique_id)
+
+    for room_id, room_name in initial_zones.items():
+        sensor = EchoMapRoomOccupancySensor(entry.entry_id, room_id, room_name)
+        sensors[room_id] = sensor
+        if sensor.unique_id not in registered_unique_ids:
+            registered_unique_ids.add(sensor.unique_id)
+            initial_entities.append(sensor)
+    async_add_entities(initial_entities)
+
+    add_state_listener = getattr(hub, "add_state_listener", None)
+    if callable(add_state_listener):
+        @callback
+        def _on_hub_state() -> None:
+            engine_connected_sensor.refresh_state()
+
+        state_unsub = add_state_listener(_on_hub_state)
+        if isinstance(unsubs, list):
+            unsubs.append(state_unsub)
+        if hasattr(entry, "async_on_unload"):
+            entry.async_on_unload(state_unsub)
 
     @callback
     def _handle_snapshot(snapshot: Mapping[str, Any]) -> None:

@@ -340,8 +340,11 @@ def test_device_tracker_and_binary_sensor_updates(tmp_path: Path) -> None:
         await async_setup_binary_sensors(hass, entry, added_sensors.extend)
 
         # Configured room entity is created upfront before first snapshot.
-        assert [s.extra_state_attributes["area_id"] for s in added_sensors] == ["couloir"]
-        assert added_sensors[0].is_on is False
+        occ_sensors = [
+            s for s in added_sensors if isinstance(s, EchoMapRoomOccupancySensor)
+        ]
+        assert [s.extra_state_attributes["area_id"] for s in occ_sensors] == ["couloir"]
+        assert occ_sensors[0].is_on is False
 
         snapshot_1 = {
             "timestamp": 1000.0,
@@ -393,7 +396,9 @@ def test_device_tracker_and_binary_sensor_updates(tmp_path: Path) -> None:
 
         # Occupancy sensors cover configured rooms, snapshot rooms, and subzones.
         sensors_by_area = {
-            s.extra_state_attributes["area_id"]: s for s in added_sensors
+            s.extra_state_attributes["area_id"]: s
+            for s in added_sensors
+            if isinstance(s, EchoMapRoomOccupancySensor)
         }
         assert set(sensors_by_area.keys()) == {
             "couloir",

@@ -19,7 +19,11 @@ from .const import (
     DEFAULT_POLL_INTERVAL_SECONDS,
     EVENT_ZONE_CROSSED,
 )
-from .discovery import async_discover_ha_context, merge_discovery_with_options
+from .discovery import (
+    async_discover_ha_context,
+    deduplicate_nodes_with_zigbee,
+    merge_discovery_with_options,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _LAYOUT_KEYS = (
@@ -233,6 +237,38 @@ class EchoMapHub:
         self._area_floors: dict[str, str | None] = {}
         self._registry_unsubs: list[Callable[[], None]] = []
         self._rediscover_task: asyncio.Task[None] | None = None
+        self._engine_connected: bool = False
+        self._engine_mode: str = "offline"
+        self._state_listeners: set[Callable[[], None]] = set()
+        self._zigbee_nodes: list[Any] = []
+
+    @property
+    def engine_connected(self) -> bool:
+        """Return True when the EchoMap engine is reachable."""
+        return self._engine_connected
+
+    @property
+    def engine_mode(self) -> str:
+        """Return active engine mode ('demo', 'live', or 'offline')."""
+        if not self._engine_connected:
+            return "offline"
+        return self._engine_mode
+
+    def add_state_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Subscribe to hub connectivity, mode, and discovery state updates."""
+        self._state_listeners.add(callback)
+
+        def _unsub() -> None:
+            self._state_listeners.discard(callback)
+
+        return _unsub
+
+    def _notify_state_listeners(self) -> None:
+        for callback in list(self._state_listeners):
+            try:
+                callback()
+            except Exception as err:  # pragma: no cover - listener isolation
+                _LOGGER.debug("EchoMap state listener failed: %s", err)
 
     @property
     def discovered_context(self) -> dict[str, Any]:
@@ -384,14 +420,39 @@ class EchoMapHub:
             else dict(snapshot)
         )
         self._latest_snapshot = merged
+        raw_mode = snapshot.get("mode")
+        mode_str = str(raw_mode).strip().lower() if raw_mode is not None else ""
+        if mode_str in {"demo", "live"}:
+            self._engine_connected = True
+            self._engine_mode = mode_str
+        elif mode_str == "offline":
+            self._engine_connected = False
+            self._engine_mode = "offline"
+        elif snapshot.get("demo_mode") is True:
+            self._engine_connected = True
+            self._engine_mode = "demo"
+        elif snapshot.get("demo_mode") is False:
+            self._engine_connected = True
+            self._engine_mode = "live"
+        else:
+            self._engine_connected = True
+            if self._engine_mode == "offline":
+                self._engine_mode = "live"
         self._detect_zone_crossings(merged)
         self._notify_subscribers(merged)
+        self._notify_state_listeners()
         return merged
 
     async def async_fetch_snapshot(self) -> dict[str, Any]:
         """Fetch one snapshot from the engine HTTP endpoint and notify subscribers."""
         url = f"{self._engine_url}/snapshot"
-        snapshot = await self._http_get(url)
+        try:
+            snapshot = await self._http_get(url)
+        except (OSError, urllib_error.URLError, ValueError, TimeoutError):
+            self._engine_connected = False
+            self._engine_mode = "offline"
+            self._notify_state_listeners()
+            raise
         return self.ingest_snapshot(snapshot)
 
     async def async_subscribe(
@@ -452,6 +513,7 @@ class EchoMapHub:
         if self._latest_snapshot is not None:
             self._latest_snapshot = self._apply_overrides(self._latest_snapshot)
             self._notify_subscribers(self._latest_snapshot)
+        self._notify_state_listeners()
 
         return {
             "saved": True,
@@ -485,9 +547,18 @@ class EchoMapHub:
             return None
         try:
             resp = await self._http_post(f"{self._engine_url}/ingest", dict(payload))
+            if not self._engine_connected:
+                self._engine_connected = True
+                if self._engine_mode == "offline":
+                    self._engine_mode = "live"
+                self._notify_state_listeners()
             return dict(resp) if isinstance(resp, Mapping) else {"status": "ingested"}
         except (OSError, urllib_error.URLError, ValueError, TimeoutError) as err:
             _LOGGER.debug("EchoMap ingest push deferred (engine unreachable): %s", err)
+            if self._engine_connected or self._engine_mode != "offline":
+                self._engine_connected = False
+                self._engine_mode = "offline"
+                self._notify_state_listeners()
             return None
         except Exception as err:  # pragma: no cover - defensive guard
             _LOGGER.warning("Unexpected EchoMap ingest error: %s", err)
@@ -507,6 +578,23 @@ class EchoMapHub:
         except Exception as err:
             _LOGGER.debug("EchoMap topology collection skipped: %s", err)
             return None
+
+        topo_nodes = getattr(topo_snapshot, "nodes", None)
+        if topo_nodes:
+            self._zigbee_nodes = (
+                list(topo_nodes.values())
+                if isinstance(topo_nodes, Mapping)
+                else list(topo_nodes)
+            )
+            if self._discovered_context:
+                deduped_nodes = deduplicate_nodes_with_zigbee(
+                    self._discovered_context.get("nodes", []),
+                    self._zigbee_nodes,
+                )
+                self._discovered_context["nodes"] = deduped_nodes
+                self._notify_state_listeners()
+                if self._discovered_context.get("rooms") or self._discovered_context.get("floors"):
+                    await self.async_push_ingest({"nodes": deduped_nodes})
 
         lqi_matrix = topo_snapshot.to_lqi_matrix()
         if not lqi_matrix:
@@ -742,6 +830,7 @@ class EchoMapHub:
             manual_rooms=manual_rooms,
             manual_deterministic=manual_deterministic,
             manual_csi=manual_csi,
+            zigbee_nodes=self._zigbee_nodes if self._zigbee_nodes else None,
         )
         self._discovered_context = merged
         self._entity_areas = dict(merged.get("entity_areas", {}))
@@ -750,6 +839,7 @@ class EchoMapHub:
 
         if callable(on_updated):
             on_updated(merged)
+        self._notify_state_listeners()
 
         if push_to_engine:
             payload = self.build_context_ingest_payload()
@@ -793,10 +883,13 @@ class EchoMapHub:
                 pass
 
         unsub_entity = async_listen("entity_registry_updated", _on_registry_event)
+        unsub_device = async_listen("device_registry_updated", _on_registry_event)
         unsub_area = async_listen("area_registry_updated", _on_registry_event)
         unsub_floor = async_listen("floor_registry_updated", _on_registry_event)
         local_unsubs = [
-            u for u in (unsub_entity, unsub_area, unsub_floor) if callable(u)
+            u
+            for u in (unsub_entity, unsub_device, unsub_area, unsub_floor)
+            if callable(u)
         ]
         self._registry_unsubs.extend(local_unsubs)
 
@@ -817,6 +910,7 @@ class EchoMapHub:
     async def async_stop(self, *_args: Any) -> None:
         """Stop background polling and clear active subscribers."""
         self._subscribers.clear()
+        self._state_listeners.clear()
         self._target_areas.clear()
         if self._rediscover_task is not None:
             self._rediscover_task.cancel()

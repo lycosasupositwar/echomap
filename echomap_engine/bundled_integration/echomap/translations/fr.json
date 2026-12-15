@@ -39,9 +39,28 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "echomap_engine_connected": {
+        "name": "Moteur connecté"
+      }
+    },
     "button": {
       "calibrate": {
         "name": "Recalibrer la carte RF"
+      }
+    },
+    "sensor": {
+      "echomap_nodes_count": {
+        "name": "Nœuds découverts"
+      },
+      "echomap_doors_count": {
+        "name": "Portes découvertes"
+      },
+      "echomap_unassigned_nodes_count": {
+        "name": "Nœuds sans étage"
+      },
+      "echomap_engine_mode": {
+        "name": "Mode du moteur"
       }
     }
   }

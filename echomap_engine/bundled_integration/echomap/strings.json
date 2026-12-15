@@ -39,9 +39,28 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "echomap_engine_connected": {
+        "name": "Engine connected"
+      }
+    },
     "button": {
       "calibrate": {
         "name": "Recalibrate RF map"
+      }
+    },
+    "sensor": {
+      "echomap_nodes_count": {
+        "name": "Discovered nodes"
+      },
+      "echomap_doors_count": {
+        "name": "Discovered doors"
+      },
+      "echomap_unassigned_nodes_count": {
+        "name": "Unassigned nodes"
+      },
+      "echomap_engine_mode": {
+        "name": "Engine mode"
       }
     }
   }

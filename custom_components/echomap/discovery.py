@@ -27,6 +27,19 @@ _LOGGER = logging.getLogger(__name__)
 
 DOOR_DEVICE_CLASSES = frozenset({"door", "opening", "window"})
 CSI_KEYWORDS = ("csi", "ftm", "respiration", "variance")
+PLUG_SENSOR_DEVICE_CLASSES = frozenset({"power", "current", "energy"})
+_PLUG_PLATFORMS = frozenset({"zha", "zigbee2mqtt", "mqtt"})
+_PLUG_SUFFIXES = (
+    "_active_power",
+    "_apparent_power",
+    "_reactive_power",
+    "_power",
+    "_current",
+    "_energy",
+    "_voltage",
+    "_switch",
+    "_outlet",
+)
 
 
 def _normalize_excluded(excluded_entities: Iterable[str] | None) -> set[str]:
@@ -163,18 +176,23 @@ def _iter_entity_registry_entries(entity_reg: Any) -> list[Any]:
     return []
 
 
-def _resolve_device_area(device_reg: Any, device_id: str | None) -> str | None:
+def _resolve_device(device_reg: Any, device_id: str | None) -> Any | None:
     if device_reg is None or not device_id:
         return None
     async_get = getattr(device_reg, "async_get", None)
-    device = None
     if callable(async_get):
         try:
-            device = async_get(device_id)
+            return async_get(device_id)
         except Exception:
-            device = None
-    elif isinstance(getattr(device_reg, "devices", None), Mapping):
-        device = device_reg.devices.get(device_id)
+            return None
+    devices = getattr(device_reg, "devices", None)
+    if isinstance(devices, Mapping):
+        return devices.get(device_id)
+    return None
+
+
+def _resolve_device_area(device_reg: Any, device_id: str | None) -> str | None:
+    device = _resolve_device(device_reg, device_id)
     if device is None:
         return None
     raw_area = getattr(device, "area_id", None)
@@ -182,21 +200,129 @@ def _resolve_device_area(device_reg: Any, device_id: str | None) -> str | None:
 
 
 def _resolve_device_floor(device_reg: Any, device_id: str | None) -> str | None:
-    if device_reg is None or not device_id:
-        return None
-    async_get = getattr(device_reg, "async_get", None)
-    device = None
-    if callable(async_get):
-        try:
-            device = async_get(device_id)
-        except Exception:
-            device = None
-    elif isinstance(getattr(device_reg, "devices", None), Mapping):
-        device = device_reg.devices.get(device_id)
+    device = _resolve_device(device_reg, device_id)
     if device is None:
         return None
     raw_floor = getattr(device, "floor_id", None)
     return str(raw_floor).strip() if raw_floor else None
+
+
+def _resolve_device_name(device_reg: Any, device_id: str | None) -> str | None:
+    device = _resolve_device(device_reg, device_id)
+    if device is None:
+        return None
+    raw_name = getattr(device, "name_by_user", None) or getattr(device, "name", None)
+    cleaned = str(raw_name).strip() if raw_name is not None else ""
+    return cleaned or None
+
+
+def _clean_plug_entity_name(entity_id: str) -> str:
+    raw = str(entity_id or "").strip()
+    object_id = raw.split(".", 1)[1] if "." in raw else raw
+    lower_obj = object_id.lower()
+    for suffix in _PLUG_SUFFIXES:
+        if lower_obj.endswith(suffix) and len(object_id) > len(suffix):
+            return object_id[: len(object_id) - len(suffix)]
+    return object_id
+
+
+def _resolve_plug_node_id(
+    device_reg: Any,
+    device_id: str | None,
+    entity_id: str,
+) -> str:
+    device_name = _resolve_device_name(device_reg, device_id)
+    if device_name:
+        return device_name
+    return _clean_plug_entity_name(entity_id)
+
+
+def _iter_zigbee_nodes(
+    zigbee_nodes: Iterable[Any] | Mapping[str, Any] | None,
+) -> Iterable[Any]:
+    if zigbee_nodes is None:
+        return ()
+    if isinstance(zigbee_nodes, Mapping):
+        return zigbee_nodes.values()
+    return zigbee_nodes
+
+
+def deduplicate_nodes_with_zigbee(
+    nodes: Iterable[Mapping[str, Any]],
+    zigbee_nodes: Iterable[Any] | Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Merge discovered nodes with Zigbee2MQTT/ZHA nodes using case-insensitive name matching."""
+    merged_list: list[dict[str, Any]] = []
+    index_by_key: dict[str, int] = {}
+
+    for raw_node in nodes:
+        if not isinstance(raw_node, Mapping):
+            continue
+        node = dict(raw_node)
+        nid = str(node.get("id") or node.get("name") or node.get("entity_id") or "").strip()
+        if not nid:
+            continue
+        node["id"] = nid
+        if not node.get("name"):
+            node["name"] = nid
+        idx = len(merged_list)
+        merged_list.append(node)
+        index_by_key.setdefault(nid.lower(), idx)
+        name_str = str(node.get("name") or "").strip()
+        if name_str:
+            index_by_key.setdefault(name_str.lower(), idx)
+
+    for zb in _iter_zigbee_nodes(zigbee_nodes):
+        if isinstance(zb, Mapping):
+            friendly_raw = (
+                zb.get("friendly_name")
+                or zb.get("friendlyName")
+                or zb.get("name")
+                or zb.get("id")
+                or zb.get("ieee")
+            )
+            ieee_raw = zb.get("ieee") or zb.get("ieeeAddr")
+            source_raw = zb.get("source")
+        else:
+            friendly_raw = (
+                getattr(zb, "friendly_name", None)
+                or getattr(zb, "name", None)
+                or getattr(zb, "id", None)
+                or getattr(zb, "ieee", None)
+            )
+            ieee_raw = getattr(zb, "ieee", None)
+            source_raw = getattr(zb, "source", None)
+
+        friendly_name = str(friendly_raw or "").strip()
+        if not friendly_name:
+            continue
+        ieee = str(ieee_raw or "").strip() or None
+        source = str(source_raw or "zigbee2mqtt").strip() or "zigbee2mqtt"
+
+        key = friendly_name.lower()
+        existing_idx = index_by_key.get(key)
+        if existing_idx is not None:
+            existing = merged_list[existing_idx]
+            if ieee and not existing.get("ieee"):
+                existing["ieee"] = ieee
+            continue
+
+        idx = len(merged_list)
+        merged_list.append(
+            {
+                "id": friendly_name,
+                "name": friendly_name,
+                "ieee": ieee,
+                "area_id": None,
+                "floor_id": None,
+                "kind": "plug",
+                "source": source,
+            }
+        )
+        index_by_key[key] = idx
+
+    merged_list.sort(key=lambda n: str(n["id"]).lower())
+    return merged_list
 
 
 def _get_live_state(hass: Any, entity_id: str) -> Any | None:
@@ -261,6 +387,7 @@ async def async_discover_ha_context(
             attrs_map: Mapping[str, Any] = attrs if isinstance(attrs, Mapping) else {}
 
             device_id = getattr(entry, "device_id", None)
+            device_name = _resolve_device_name(device_reg, device_id)
             raw_area = (
                 getattr(entry, "area_id", None)
                 or _resolve_device_area(device_reg, device_id)
@@ -286,6 +413,8 @@ async def async_discover_ha_context(
             candidates.append(
                 {
                     "entity_id": entity_id,
+                    "device_id": str(device_id).strip() if device_id else None,
+                    "device_name": device_name,
                     "area_id": area_id,
                     "floor_id": floor_id,
                     "device_class": device_class,
@@ -324,6 +453,8 @@ async def async_discover_ha_context(
                 candidates.append(
                     {
                         "entity_id": entity_id,
+                        "device_id": None,
+                        "device_name": None,
                         "area_id": area_id,
                         "floor_id": floor_id,
                         "device_class": device_class,
@@ -338,18 +469,89 @@ async def async_discover_ha_context(
                         room_entry["floor_id"] = floor_id
                     rooms_by_id[area_id] = room_entry
 
+    plug_device_ids: set[str] = set()
+    for item in candidates:
+        eid = item["entity_id"]
+        if eid.lower() in excluded_set:
+            continue
+        dc = item["device_class"]
+        plat = item["platform"]
+        did = item.get("device_id")
+        is_primary_plug = (
+            (eid.startswith("sensor.") and dc == "power")
+            or (
+                eid.startswith("switch.")
+                and plat in _PLUG_PLATFORMS
+                and dc in {"outlet", "switch", ""}
+            )
+        )
+        if did and is_primary_plug:
+            plug_device_ids.add(did)
+
     csi_sensors: list[dict[str, Any]] = []
     door_sensors: list[dict[str, Any]] = []
     power_sensors: list[dict[str, Any]] = []
     nodes: list[dict[str, Any]] = []
     seen_node_ids: set[str] = set()
+    plug_groups: dict[str, dict[str, Any]] = {}
+    plug_key_by_device: dict[str, str] = {}
     entity_areas: dict[str, str] = {}
     entity_floors: dict[str, str | None] = {}
+
+    def _add_plug_entity(
+        *,
+        entity_id: str,
+        device_id: str | None,
+        device_name: str | None,
+        area_id: str | None,
+        floor_id: str | None,
+        is_power: bool,
+        is_switch: bool,
+    ) -> None:
+        if area_id:
+            entity_areas[entity_id] = area_id
+        entity_floors[entity_id] = floor_id
+
+        resolved_name = device_name or _resolve_plug_node_id(device_reg, device_id, entity_id)
+        group_key = (
+            plug_key_by_device.get(device_id)
+            if device_id and device_id in plug_key_by_device
+            else resolved_name.lower()
+        )
+        if device_id:
+            plug_key_by_device.setdefault(device_id, group_key)
+
+        priority = 2 if is_power else (1 if is_switch else 0)
+        group = plug_groups.get(group_key)
+        if group is None:
+            plug_groups[group_key] = {
+                "id": resolved_name,
+                "name": resolved_name,
+                "entity_id": entity_id,
+                "_priority": priority,
+                "entity_ids": [entity_id],
+                "area_id": area_id,
+                "floor_id": floor_id,
+                "kind": "plug",
+            }
+            return
+
+        if entity_id not in group["entity_ids"]:
+            group["entity_ids"].append(entity_id)
+        if priority > group["_priority"]:
+            group["entity_id"] = entity_id
+            group["_priority"] = priority
+        if not group.get("area_id") and area_id:
+            group["area_id"] = area_id
+        if group.get("floor_id") is None and floor_id is not None:
+            group["floor_id"] = floor_id
 
     for item in candidates:
         entity_id = item["entity_id"]
         if entity_id.lower() in excluded_set:
             continue
+        device_id = item.get("device_id")
+        device_name = item.get("device_name")
         area_id = item["area_id"]
         floor_id = item["floor_id"]
         device_class = item["device_class"]
@@ -375,41 +577,45 @@ async def async_discover_ha_context(
             power_sensors.append(
                 {"entity_id": entity_id, "area_id": area_id, "floor_id": floor_id}
             )
-            if area_id:
-                entity_areas[entity_id] = area_id
-            entity_floors[entity_id] = floor_id
-            if entity_id not in seen_node_ids:
-                seen_node_ids.add(entity_id)
-                nodes.append(
-                    {
-                        "id": entity_id,
-                        "entity_id": entity_id,
-                        "area_id": area_id,
-                        "floor_id": floor_id,
-                        "kind": "plug",
-                    }
-                )
+            _add_plug_entity(
+                entity_id=entity_id,
+                device_id=device_id,
+                device_name=device_name,
+                area_id=area_id,
+                floor_id=floor_id,
+                is_power=True,
+                is_switch=False,
+            )
+            continue
+
+        if entity_id.startswith("sensor.") and device_class in PLUG_SENSOR_DEVICE_CLASSES and (
+            platform in _PLUG_PLATFORMS or (device_id and device_id in plug_device_ids)
+        ):
+            _add_plug_entity(
+                entity_id=entity_id,
+                device_id=device_id,
+                device_name=device_name,
+                area_id=area_id,
+                floor_id=floor_id,
+                is_power=False,
+                is_switch=False,
+            )
             continue
 
         if (
             entity_id.startswith("switch.")
-            and platform in {"zha", "zigbee2mqtt", "mqtt"}
+            and platform in _PLUG_PLATFORMS
             and device_class in {"outlet", "switch", ""}
         ):
-            if area_id:
-                entity_areas[entity_id] = area_id
-            entity_floors[entity_id] = floor_id
-            if entity_id not in seen_node_ids:
-                seen_node_ids.add(entity_id)
-                nodes.append(
-                    {
-                        "id": entity_id,
-                        "entity_id": entity_id,
-                        "area_id": area_id,
-                        "floor_id": floor_id,
-                        "kind": "plug",
-                    }
-                )
+            _add_plug_entity(
+                entity_id=entity_id,
+                device_id=device_id,
+                device_name=device_name,
+                area_id=area_id,
+                floor_id=floor_id,
+                is_power=False,
+                is_switch=True,
+            )
             continue
 
         if entity_id.startswith("sensor.") and (
@@ -434,11 +640,28 @@ async def async_discover_ha_context(
                     }
                 )
 
+    for group in plug_groups.values():
+        nid = group["id"]
+        if nid.lower() in seen_node_ids:
+            continue
+        seen_node_ids.add(nid.lower())
+        nodes.append(
+            {
+                "id": nid,
+                "name": group["name"],
+                "entity_id": group["entity_id"],
+                "entity_ids": sorted(group["entity_ids"]),
+                "area_id": group["area_id"],
+                "floor_id": group["floor_id"],
+                "kind": "plug",
+            }
+        )
+
     sorted_rooms = sorted(rooms_by_id.values(), key=lambda r: r["area_id"])
     csi_sensors.sort(key=lambda r: r["entity_id"])
     door_sensors.sort(key=lambda r: r["entity_id"])
     power_sensors.sort(key=lambda r: r["entity_id"])
-    nodes.sort(key=lambda n: n["id"])
+    nodes.sort(key=lambda n: n["id"].lower())
 
     return {
         "floors": floors,
@@ -479,6 +702,7 @@ def merge_discovery_with_options(
     manual_rooms: Iterable[str] = (),
     manual_deterministic: Iterable[str] = (),
     manual_csi: Iterable[str] = (),
+    zigbee_nodes: Iterable[Any] | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge auto-discovered HA context with manual options while respecting exclusions."""
     excluded_set = _normalize_excluded(excluded_entities)
@@ -571,49 +795,94 @@ def merge_discovery_with_options(
             if aid_str:
                 area_floors[aid_str] = str(raw_floor).strip() if raw_floor else None
 
-    nodes_by_id: dict[str, dict[str, Any]] = {}
+    nodes_by_key: dict[str, dict[str, Any]] = {}
+    covered_entity_ids: set[str] = set()
     for node in disc.get("nodes", []) if isinstance(disc.get("nodes"), list) else []:
         if not isinstance(node, Mapping):
             continue
         nid = str(node.get("id") or node.get("entity_id") or "").strip()
         if not nid or nid.lower() in excluded_set:
             continue
+        raw_entity_ids = node.get("entity_ids")
+        if isinstance(raw_entity_ids, list) and raw_entity_ids:
+            filtered_eids = [
+                str(e).strip()
+                for e in raw_entity_ids
+                if str(e).strip() and str(e).strip().lower() not in excluded_set
+            ]
+            if not filtered_eids:
+                continue
+        else:
+            filtered_eids = []
+
+        primary_eid = str(node.get("entity_id") or (filtered_eids[0] if filtered_eids else nid)).strip()
+        if primary_eid.lower() in excluded_set:
+            if filtered_eids:
+                primary_eid = filtered_eids[0]
+            else:
+                continue
+
         raw_floor = node.get("floor_id")
-        nodes_by_id[nid] = {
+        node_entry = {
             **dict(node),
             "id": nid,
-            "entity_id": str(node.get("entity_id") or nid).strip(),
+            "name": str(node.get("name") or nid).strip() or nid,
+            "entity_id": primary_eid,
             "floor_id": str(raw_floor).strip() if raw_floor else None,
         }
+        if filtered_eids:
+            node_entry["entity_ids"] = filtered_eids
+
+        nodes_by_key[nid.lower()] = node_entry
+        covered_entity_ids.add(primary_eid.lower())
+        for sub_eid in filtered_eids:
+            covered_entity_ids.add(sub_eid.lower())
 
     for eid in det_ids:
-        if eid.startswith("binary_sensor.") or eid in nodes_by_id:
+        low_eid = eid.lower()
+        if eid.startswith("binary_sensor.") or low_eid in covered_entity_ids or low_eid in nodes_by_key:
             continue
-        nodes_by_id[eid] = {
-            "id": eid,
+        cleaned_name = _clean_plug_entity_name(eid) if "." in eid else eid
+        if cleaned_name.lower() in nodes_by_key:
+            covered_entity_ids.add(low_eid)
+            continue
+        nodes_by_key[cleaned_name.lower()] = {
+            "id": cleaned_name,
+            "name": cleaned_name,
             "entity_id": eid,
+            "entity_ids": [eid],
             "area_id": entity_areas.get(eid),
             "floor_id": entity_floors.get(eid),
             "kind": "plug",
         }
+        covered_entity_ids.add(low_eid)
         entity_floors.setdefault(eid, None)
 
     for eid in csi_ids:
-        if eid in nodes_by_id:
+        low_eid = eid.lower()
+        if low_eid in covered_entity_ids or low_eid in nodes_by_key:
             continue
-        nodes_by_id[eid] = {
+        nodes_by_key[low_eid] = {
             "id": eid,
+            "name": eid,
             "entity_id": eid,
             "area_id": entity_areas.get(eid),
             "floor_id": entity_floors.get(eid),
             "kind": "csi",
         }
+        covered_entity_ids.add(low_eid)
         entity_floors.setdefault(eid, None)
+
+    final_nodes = (
+        deduplicate_nodes_with_zigbee(nodes_by_key.values(), zigbee_nodes)
+        if zigbee_nodes is not None
+        else sorted(nodes_by_key.values(), key=lambda n: str(n["id"]).lower())
+    )
 
     return {
         "floors": floors,
         "rooms": sorted(rooms_by_id.values(), key=lambda r: r["area_id"]),
-        "nodes": sorted(nodes_by_id.values(), key=lambda n: n["id"]),
+        "nodes": final_nodes,
         "deterministic_entities": det_ids,
         "csi_sensors": csi_ids,
         "entity_areas": entity_areas,
