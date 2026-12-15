@@ -78,6 +78,22 @@ EXCLUDED_SYSTEM_KEYWORDS = (
     "z2m_bridge",
     "z2m bridge",
 )
+EXCLUDED_SWITCH_PLUG_KEYWORDS = (
+    "scale_protection",
+    "child_lock",
+    "window_detection",
+    "open_window",
+    "boost",
+    "trigger",
+    "radiateur",
+    "radiator",
+    "thermostat",
+    "trv",
+    "valve",
+    "indicator",
+    "backlight",
+    "led_enable",
+)
 EXCLUDED_DOOR_KEYWORDS = (
     "nspanel",
     "blueprint",
@@ -643,7 +659,7 @@ async def async_discover_ha_context(
             and item["entity_category"] not in EXCLUDED_ENTITY_CATEGORIES
             and not _contains_any_keyword(
                 (eid, item.get("original_name"), item.get("device_name")),
-                EXCLUDED_SYSTEM_KEYWORDS,
+                EXCLUDED_SYSTEM_KEYWORDS + EXCLUDED_SWITCH_PLUG_KEYWORDS,
             )
         )
         if did and (_is_valid_power_sensor(item) or is_valid_switch_plug):
@@ -778,7 +794,7 @@ async def async_discover_ha_context(
             and item["entity_category"] not in EXCLUDED_ENTITY_CATEGORIES
             and not _contains_any_keyword(
                 (entity_id, unique_id, item.get("original_name"), device_name),
-                EXCLUDED_SYSTEM_KEYWORDS,
+                EXCLUDED_SYSTEM_KEYWORDS + EXCLUDED_SWITCH_PLUG_KEYWORDS,
             )
         ):
             _add_plug_entity(
