@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -57,6 +58,7 @@ except ImportError:  # pragma: no cover - lightweight fallback for unit tests
     cv = _FallbackCV()  # type: ignore[assignment]
 
 from .const import (
+    CONF_CSI_SENSORS,
     CONF_DETERMINISTIC_ENTITIES,
     CONF_ENGINE_URL,
     CONF_POLL_INTERVAL,
@@ -65,6 +67,7 @@ from .const import (
     DATA_FRONTEND_REGISTERED,
     DATA_HUB,
     DEFAULT_ENGINE_URL,
+    DEFAULT_LQI_POLL_INTERVAL,
     DEFAULT_POLL_INTERVAL_SECONDS,
     DOMAIN,
     FRONTEND_CARD_URL,
@@ -73,6 +76,7 @@ from .const import (
 )
 from .hub import EchoMapHub
 from .websocket_api import async_register_websocket_commands
+from .zigbee_topology import ZigbeeTopologyCollector
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -126,6 +130,92 @@ def async_register_deterministic_listener(
     return unsub
 
 
+def _schedule_nonblocking(hass: Any, coro: Any) -> None:
+    """Schedule an async coroutine without blocking the Home Assistant event loop."""
+    create_task = getattr(hass, "async_create_task", None)
+    if callable(create_task):
+        create_task(coro)
+        return
+    try:
+        asyncio.get_running_loop().create_task(coro)
+    except RuntimeError:
+        coro.close()
+
+
+def _discover_zigbee_backends(hass: Any) -> tuple[Any, Any]:
+    """Best-effort discovery of ZHA gateway or MQTT client in hass.data."""
+    data = getattr(hass, "data", None)
+    if not isinstance(data, dict):
+        return None, None
+    zha_gateway = None
+    zha_data = data.get("zha")
+    if isinstance(zha_data, dict):
+        zha_gateway = zha_data.get("gateway") or zha_data.get("application_controller")
+    elif zha_data is not None:
+        zha_gateway = getattr(zha_data, "gateway_proxy", None) or getattr(
+            zha_data, "gateway", None
+        )
+
+    mqtt_client = None
+    mqtt_data = data.get("mqtt")
+    if isinstance(mqtt_data, dict):
+        mqtt_client = mqtt_data.get("client")
+    elif mqtt_data is not None:
+        mqtt_client = getattr(mqtt_data, "client", None)
+    return zha_gateway, mqtt_client
+
+
+def _build_deterministic_ingest_payload(
+    entity_id: str | None, new_state: Any
+) -> dict[str, Any] | None:
+    if not entity_id or new_state is None:
+        return None
+    eid = str(entity_id).strip()
+    state_val = str(getattr(new_state, "state", "") or "").strip()
+    low_state = state_val.lower()
+    if low_state in {"", "unknown", "unavailable"}:
+        return None
+
+    if eid.startswith("binary_sensor."):
+        return {
+            "door_events": [
+                {
+                    "door_id": eid,
+                    "is_open": low_state in {"on", "open", "true", "1"},
+                }
+            ]
+        }
+
+    attrs = getattr(new_state, "attributes", None)
+    area_id = str(attrs.get("area_id", "default")) if isinstance(attrs, dict) else "default"
+    try:
+        power_w = float(state_val)
+    except ValueError:
+        power_w = 20.0 if low_state in {"on", "true", "1"} else 0.0
+    return {
+        "plug_states": [
+            {
+                "entity_id": eid,
+                "area_id": area_id,
+                "power_w": power_w,
+            }
+        ]
+    }
+
+
+def _build_csi_ingest_payload(
+    entity_id: str | None, new_state: Any
+) -> dict[str, Any] | None:
+    if not entity_id or new_state is None:
+        return None
+    state_val = str(getattr(new_state, "state", "") or "").strip()
+    try:
+        numeric = float(state_val)
+    except ValueError:
+        return None
+    return {"csi_samples": {str(entity_id): numeric}}
+
+
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
     """Set up global EchoMap Lovelace assets and WebSocket commands."""
     hass.data.setdefault(DOMAIN, {})
@@ -169,11 +259,44 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 entity_id,
                 new_state.state if new_state is not None else None,
             )
+            payload = _build_deterministic_ingest_payload(entity_id, new_state)
+            if payload is not None:
+                _schedule_nonblocking(hass, hub.async_push_ingest(payload))
 
         det_unsub = async_register_deterministic_listener(
             hass, deterministic_entities, _on_deterministic_event
         )
         unsubs.append(det_unsub)
+
+    csi_sensors = sorted(
+        {str(eid) for eid in entry_options.get(CONF_CSI_SENSORS, []) if eid}
+    )
+    if csi_sensors:
+
+        @callback
+        def _on_csi_event(event: Event) -> None:
+            payload = _build_csi_ingest_payload(
+                event.data.get("entity_id"),
+                event.data.get("new_state"),
+            )
+            if payload is not None:
+                _schedule_nonblocking(hass, hub.async_push_ingest(payload))
+
+        csi_unsub = async_track_state_change_event(hass, csi_sensors, _on_csi_event)
+        unsubs.append(csi_unsub)
+
+    zha_gateway, mqtt_client = _discover_zigbee_backends(hass)
+    if zha_gateway is not None or mqtt_client is not None:
+        collector = ZigbeeTopologyCollector(
+            zha_gateway=zha_gateway,
+            mqtt_client=mqtt_client,
+            min_interval_seconds=DEFAULT_LQI_POLL_INTERVAL,
+        )
+        topo_unsub = hub.start_topology_polling(
+            collector, interval_s=DEFAULT_LQI_POLL_INTERVAL
+        )
+        if callable(topo_unsub):
+            unsubs.append(topo_unsub)
 
     person_unsub = hub.attach_person_away_listener()
     if callable(person_unsub):

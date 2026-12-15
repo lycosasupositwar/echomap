@@ -1,5 +1,5 @@
 name: EchoMap Engine
-version: "0.1.0"
+version: "0.1.2"
 slug: echomap_engine
 description: Spatial RF mapping engine and automatic integration installer for EchoMap
 url: https://github.com/echomap/echomap
@@ -15,12 +15,20 @@ ports_description:
 map:
   - config:rw
 options:
-  log_level: info
-  lqi_poll_interval_seconds: 900
-  demo_mode: true
+  mode: demo
   port: 8765
+  zigbee_source: auto
+  z2m_base_topic: zigbee2mqtt
+  lqi_poll_interval_seconds: 900
+  update_hz: 2.0
+  particle_count: 200
+  log_level: info
 schema:
-  log_level: list(debug|info|warning|error)
-  lqi_poll_interval_seconds: int(60,86400)
-  demo_mode: bool
+  mode: list(demo|live)
   port: int(1024,65535)
+  zigbee_source: list(auto|zha|zigbee2mqtt|none)
+  z2m_base_topic: str
+  lqi_poll_interval_seconds: int(60,86400)
+  update_hz: float(0.5,10.0)
+  particle_count: int(50,1000)
+  log_level: list(debug|info|warning|error)

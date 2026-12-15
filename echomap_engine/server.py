@@ -100,7 +100,7 @@ def apply_layout_overrides(
 
 
 class EchoMapEngineServer:
-    """Asyncio HTTP/1.1 server exposing /health, /snapshot, /layout, and /calibrate."""
+    """Asyncio HTTP/1.1 server exposing /health, /snapshot, /layout, /calibrate, and /ingest."""
 
     def __init__(
         self,
@@ -111,6 +111,7 @@ class EchoMapEngineServer:
         layout_path: Path = DEFAULT_LAYOUT_OVERRIDES_PATH,
         on_layout_saved: Callable[[dict[str, Any]], None] | None = None,
         on_calibrate: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+        on_ingest: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
     ) -> None:
         self._host = str(host)
         self._port = int(port)
@@ -118,6 +119,7 @@ class EchoMapEngineServer:
         self._layout_path = Path(layout_path)
         self._on_layout_saved = on_layout_saved
         self._on_calibrate = on_calibrate
+        self._on_ingest = on_ingest
         self._layout_overrides: dict[str, Any] = load_layout_overrides(self._layout_path)
         self._latest_snapshot: dict[str, Any] | None = None
         self._server: asyncio.AbstractServer | None = None
@@ -309,6 +311,33 @@ class EchoMapEngineServer:
                 result = {
                     "status": "calibrated",
                     "reason": str(payload.get("reason", "manual")),
+                    "timestamp": round(time.time(), 3),
+                }
+            await self._send_json(writer, 200, result)
+            return
+
+        if path == "/ingest":
+            if method != "POST":
+                await self._send_json(writer, 405, {"error": "method_not_allowed"})
+                return
+            try:
+                payload = json.loads(body_bytes.decode("utf-8") if body_bytes else "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                await self._send_json(writer, 400, {"error": "invalid_json"})
+                return
+            if not isinstance(payload, Mapping):
+                await self._send_json(writer, 400, {"error": "json_object_required"})
+                return
+
+            if self._on_ingest is not None:
+                raw_result = self._on_ingest(payload)
+                result = dict(raw_result) if isinstance(raw_result, Mapping) else {}
+                result.setdefault("status", "ingested")
+                result.setdefault("timestamp", round(time.time(), 3))
+            else:
+                result = {
+                    "status": "ingested",
+                    "accepted_keys": sorted(str(k) for k in payload.keys()),
                     "timestamp": round(time.time(), 3),
                 }
             await self._send_json(writer, 200, result)

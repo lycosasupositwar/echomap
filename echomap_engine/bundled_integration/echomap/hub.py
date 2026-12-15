@@ -14,6 +14,7 @@ from urllib import error as urllib_error, request as urllib_request
 from .const import (
     DEFAULT_AUTO_CALIBRATION_COOLDOWN_SECONDS,
     DEFAULT_ENGINE_URL,
+    DEFAULT_LQI_POLL_INTERVAL,
     DEFAULT_POLL_INTERVAL_SECONDS,
     EVENT_ZONE_CROSSED,
 )
@@ -118,6 +119,7 @@ class EchoMapHub:
 
         self._subscribers: set[Callable[[dict[str, Any]], None]] = set()
         self._poll_task: asyncio.Task[None] | None = None
+        self._topology_task: asyncio.Task[None] | None = None
         self._latest_snapshot: dict[str, Any] | None = None
         self._target_areas: dict[str, str | None] = {}
         self._layout_overrides: dict[str, Any] = self._load_local_layout()
@@ -314,6 +316,76 @@ class EchoMapHub:
             self._last_calibration_ts = round(time.time(), 3)
         return dict(resp)
 
+    async def async_push_ingest(
+        self, payload: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Push live sensor/topology observations to POST /ingest without raising on network loss."""
+        if not isinstance(payload, Mapping) or not payload:
+            return None
+        try:
+            resp = await self._http_post(f"{self._engine_url}/ingest", dict(payload))
+            return dict(resp) if isinstance(resp, Mapping) else {"status": "ingested"}
+        except (OSError, urllib_error.URLError, ValueError, TimeoutError) as err:
+            _LOGGER.debug("EchoMap ingest push deferred (engine unreachable): %s", err)
+            return None
+        except Exception as err:  # pragma: no cover - defensive guard
+            _LOGGER.warning("Unexpected EchoMap ingest error: %s", err)
+            return None
+
+    async def async_push_topology(
+        self,
+        collector: Any,
+        *,
+        force: bool = False,
+    ) -> dict[str, Any] | None:
+        """Collect Zigbee LQI matrix and forward non-empty topology to POST /ingest."""
+        if collector is None:
+            return None
+        try:
+            topo_snapshot = await collector.async_collect(force=force)
+        except Exception as err:
+            _LOGGER.debug("EchoMap topology collection skipped: %s", err)
+            return None
+
+        lqi_matrix = topo_snapshot.to_lqi_matrix()
+        if not lqi_matrix:
+            return None
+        serialized = {
+            f"{a}|{b}": round(float(val), 3) for (a, b), val in lqi_matrix.items()
+        }
+        return await self.async_push_ingest({"lqi_matrix": serialized})
+
+    def start_topology_polling(
+        self,
+        collector: Any,
+        *,
+        interval_s: float = DEFAULT_LQI_POLL_INTERVAL,
+    ) -> Callable[[], None]:
+        """Start periodic non-blocking Zigbee topology collection & ingestion."""
+        if collector is None:
+            return lambda: None
+        effective_interval = max(10.0, float(interval_s))
+
+        if self._topology_task is not None and not self._topology_task.done():
+            self._topology_task.cancel()
+
+        async def _topology_loop() -> None:
+            try:
+                while True:
+                    await self.async_push_topology(collector, force=False)
+                    await asyncio.sleep(effective_interval)
+            except asyncio.CancelledError:
+                return
+
+        self._topology_task = asyncio.create_task(_topology_loop())
+
+        def _stop_topology() -> None:
+            if self._topology_task is not None:
+                self._topology_task.cancel()
+                self._topology_task = None
+
+        return _stop_topology
+
     async def async_handle_person_state_change(
         self,
         entity_id: str,
@@ -413,3 +485,10 @@ class EchoMapHub:
             except asyncio.CancelledError:
                 pass
             self._poll_task = None
+        if self._topology_task is not None:
+            self._topology_task.cancel()
+            try:
+                await self._topology_task
+            except asyncio.CancelledError:
+                pass
+            self._topology_task = None

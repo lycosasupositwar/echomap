@@ -1,0 +1,39 @@
+configuration:
+  mode:
+    name: Operating Mode
+    description: >-
+      Select 'demo' to run the built-in 2-room simulated scenario or 'live' to
+      reconstruct the map and track presence from real ingested sensor data.
+  port:
+    name: Engine HTTP Port
+    description: >-
+      TCP port exposed by the EchoMap Engine HTTP server (default: 8765).
+  zigbee_source:
+    name: Zigbee Topology Source
+    description: >-
+      Zigbee backend used to collect router LQI matrices ('auto', 'zha',
+      'zigbee2mqtt', or 'none').
+  z2m_base_topic:
+    name: Zigbee2MQTT Base Topic
+    description: >-
+      Root MQTT topic used by Zigbee2MQTT when collecting the network map
+      (default: 'zigbee2mqtt').
+  lqi_poll_interval_seconds:
+    name: LQI Poll Interval (seconds)
+    description: >-
+      Interval in seconds between periodic Zigbee LQI/RSSI topology refreshes
+      for spatial map reconstruction (60 to 86400).
+  update_hz:
+    name: Tracking Update Rate (Hz)
+    description: >-
+      Particle filter and snapshot refresh frequency in Hertz (0.5 to 10.0 Hz).
+      Lower values reduce CPU usage on constrained hosts.
+  particle_count:
+    name: Particle Count
+    description: >-
+      Number of particles per tracked target in the constrained particle filter
+      (50 to 1000). Lower values reduce CPU load.
+  log_level:
+    name: Log Level
+    description: >-
+      Verbosity of the EchoMap Engine logs ('debug', 'info', 'warning', 'error').

@@ -1,0 +1,39 @@
+configuration:
+  mode:
+    name: Mode de fonctionnement
+    description: >-
+      Sélectionnez 'demo' pour exécuter le scénario simulé à 2 pièces ou 'live'
+      pour reconstruire le plan et suivre la présence depuis vos capteurs réels.
+  port:
+    name: Port HTTP du moteur
+    description: >-
+      Port TCP exposé par le serveur HTTP EchoMap Engine (par défaut : 8765).
+  zigbee_source:
+    name: Source de topologie Zigbee
+    description: >-
+      Backend Zigbee utilisé pour collecter la matrice LQI des routeurs
+      ('auto', 'zha', 'zigbee2mqtt' ou 'none').
+  z2m_base_topic:
+    name: Topic de base Zigbee2MQTT
+    description: >-
+      Topic MQTT racine utilisé par Zigbee2MQTT pour la requête de carte réseau
+      (par défaut : 'zigbee2mqtt').
+  lqi_poll_interval_seconds:
+    name: Intervalle de collecte LQI (secondes)
+    description: >-
+      Délai en secondes entre deux collectes périodiques de topologie LQI/RSSI
+      Zigbee (de 60 à 86400).
+  update_hz:
+    name: Fréquence de mise à jour (Hz)
+    description: >-
+      Cadence du filtre particulaire et du simulateur en Hertz (0.5 à 10.0 Hz).
+      Réduire cette valeur diminue l'utilisation CPU.
+  particle_count:
+    name: Nombre de particules
+    description: >-
+      Nombre de particules par cible suivie dans le filtre particulaire
+      (de 50 à 1000). Réduire cette valeur allège la charge CPU.
+  log_level:
+    name: Niveau de journalisation
+    description: >-
+      Verbosité des journaux d'EchoMap Engine ('debug', 'info', 'warning', 'error').

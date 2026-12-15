@@ -1,3 +1,5 @@
+![EchoMap Banner](assets/echomap_banner.png)
+
 # EchoMap — Spatial RF Map pour Home Assistant
 
 EchoMap transforme vos nœuds Wi-Fi ESP32 (CSI + IEEE 802.11mc FTM) et vos routeurs/capteurs Zigbee existants en une **carte spatiale 2D temps réel** sous Home Assistant :
