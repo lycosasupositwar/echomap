@@ -190,13 +190,38 @@ def _sanitize_room_layouts(raw_layouts: Any) -> dict[str, dict[str, Any]]:
     return cleaned
 
 
+_EXCLUDED_SYSTEM_NODE_KEYWORDS = (
+    "nspanel",
+    "ns_panel",
+    "blueprint",
+    "nextion",
+    "screensaver",
+    "current_page",
+    "version_esphome",
+    "display_mode",
+    "display_current_brightness",
+    "zigbee2mqtt_bridge",
+    "zigbee2mqtt bridge",
+    "permit_join",
+    "z2m_bridge",
+    "z2m bridge",
+)
+
+
+def _is_excluded_system_node(node_id: Any) -> bool:
+    text = str(node_id or "").strip().lower()
+    if not text:
+        return False
+    return any(kw in text for kw in _EXCLUDED_SYSTEM_NODE_KEYWORDS)
+
+
 def _sanitize_node_positions(raw_positions: Any) -> dict[str, dict[str, float]]:
     cleaned: dict[str, dict[str, float]] = {}
     if not isinstance(raw_positions, Mapping):
         return cleaned
     for raw_nid, raw_pos in raw_positions.items():
         nid = str(raw_nid or "").strip()
-        if not nid:
+        if not nid or _is_excluded_system_node(nid):
             continue
         x_val = y_val = math.nan
         if isinstance(raw_pos, Mapping):
@@ -225,7 +250,17 @@ def sanitize_layout_overrides(payload: Mapping[str, Any]) -> dict[str, Any]:
     for key in ("inferred_walls", "nodes", "rooms"):
         raw_list = payload.get(key)
         if isinstance(raw_list, list):
-            cleaned[key] = [dict(item) for item in raw_list if isinstance(item, Mapping)]
+            if key == "nodes":
+                cleaned[key] = [
+                    dict(item)
+                    for item in raw_list
+                    if isinstance(item, Mapping)
+                    and not _is_excluded_system_node(item.get("id"))
+                    and not _is_excluded_system_node(item.get("entity_id"))
+                    and not _is_excluded_system_node(item.get("name"))
+                ]
+            else:
+                cleaned[key] = [dict(item) for item in raw_list if isinstance(item, Mapping)]
 
     raw_bounds = payload.get("bounds")
     if isinstance(raw_bounds, Mapping):
@@ -247,7 +282,7 @@ def sanitize_layout_overrides(payload: Mapping[str, Any]) -> dict[str, Any]:
         for raw_nid, raw_fid in raw_nfo.items():
             nid = str(raw_nid or "").strip()
             fid = str(raw_fid).strip() if raw_fid is not None else ""
-            if nid and fid:
+            if nid and fid and not _is_excluded_system_node(nid):
                 nfo[nid] = fid
         cleaned["node_floor_overrides"] = nfo
 
@@ -395,20 +430,28 @@ def apply_layout_overrides(
     # Overlay node_positions onto snapshot nodes
     node_positions = overrides.get("node_positions")
     if isinstance(node_positions, Mapping) and node_positions:
-        result["node_positions"] = {
-            str(k): dict(v) for k, v in node_positions.items() if isinstance(v, Mapping)
+        clean_positions = {
+            str(k): dict(v)
+            for k, v in node_positions.items()
+            if isinstance(v, Mapping) and not _is_excluded_system_node(k)
         }
+        result["node_positions"] = clean_positions
         base_nodes = [
-            dict(n) for n in (result.get("nodes") or []) if isinstance(n, Mapping)
+            dict(n)
+            for n in (result.get("nodes") or [])
+            if isinstance(n, Mapping)
+            and not _is_excluded_system_node(n.get("id"))
+            and not _is_excluded_system_node(n.get("entity_id"))
         ]
+        had_base_nodes = bool(base_nodes)
         nodes_by_id: dict[str, int] = {
             str(n["id"]): idx
             for idx, n in enumerate(base_nodes)
             if n.get("id")
         }
-        for raw_nid, pos in node_positions.items():
+        for raw_nid, pos in clean_positions.items():
             nid = str(raw_nid or "").strip()
-            if not nid or not isinstance(pos, Mapping):
+            if not nid or _is_excluded_system_node(nid) or not isinstance(pos, Mapping):
                 continue
             try:
                 nx = round(float(pos["x"]), 3)
@@ -421,7 +464,7 @@ def apply_layout_overrides(
                 node_obj = base_nodes[nodes_by_id[nid]]
                 node_obj["x"] = nx
                 node_obj["y"] = ny
-            else:
+            elif not had_base_nodes:
                 node_obj = {"id": nid, "x": nx, "y": ny}
                 nodes_by_id[nid] = len(base_nodes)
                 base_nodes.append(node_obj)
