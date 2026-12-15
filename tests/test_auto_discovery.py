@@ -540,6 +540,7 @@ def test_dynamic_hot_entity_creation_and_shared_device_info(tmp_path: Path) -> N
     asyncio.run(_run())
 
 
+
 def test_zigbee_plug_grouping_by_device_name_and_z2m_deduplication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -803,6 +804,7 @@ def test_zigbee_plug_grouping_by_device_name_and_z2m_deduplication(
     asyncio.run(_run())
 
 
+
 def test_diagnostic_entities_and_engine_connectivity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -991,6 +993,7 @@ def test_diagnostic_entities_and_engine_connectivity(
         await hub.async_stop()
 
     asyncio.run(_run())
+
 
 
 def test_nspanel_and_diagnostic_entities_filtered_out(
@@ -1285,3 +1288,45 @@ def test_nspanel_and_diagnostic_entities_filtered_out(
         await hub.async_stop()
 
     asyncio.run(_run())
+
+
+
+def test_device_registry_area_inheritance_and_nspanel_temperature_rejected() -> None:
+    from types import SimpleNamespace
+
+    area_reg = _FakeAreaRegistry([("salon", "Salon")])
+    area_reg._areas["salon"].floor_id = "rdc"
+    dev_reg = _FakeDeviceRegistry({"dev_esp": SimpleNamespace(id="dev_esp", name="ESP32 Salon", area_id="salon", floor_id=None)})
+    ent_reg = _FakeEntityRegistry(
+        [
+            SimpleNamespace(
+                entity_id="sensor.esp32_salon_csi_variance",
+                platform="esphome",
+                device_id="dev_esp",
+                area_id=None,
+                unique_id="esp_csi",
+            ),
+            SimpleNamespace(
+                entity_id="sensor.nspanel_temperature",
+                platform="esphome",
+                device_id=None,
+                area_id=None,
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+        ]
+    )
+    states = _FakeStatesManager(
+        [
+            _FakeState("sensor.esp32_salon_csi_variance", "0.25"),
+            _FakeState("sensor.nspanel_temperature", "22.5", {"unit_of_measurement": "°C"}),
+        ]
+    )
+    from custom_components.echomap.discovery import discover_ha_context
+
+    ctx = discover_ha_context(SimpleNamespace(states=states), ent_reg, area_reg, dev_reg)
+    assert ctx["csi_sensors"] == ["sensor.esp32_salon_csi_variance"]
+    csi_nodes = [n for n in ctx["nodes"] if n["entity_id"] == "sensor.esp32_salon_csi_variance"]
+    assert len(csi_nodes) == 1
+    assert csi_nodes[0]["area_id"] == "salon"
+    assert csi_nodes[0]["floor_id"] == "rdc"

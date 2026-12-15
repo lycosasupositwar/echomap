@@ -98,7 +98,7 @@ def test_addon_config_options_translations_and_numpy_pin(tmp_path: Path) -> None
         assert schemas["zigbee_source"] == "list(auto|zha|zigbee2mqtt|none)"
         assert schemas["update_hz"] == "float(0.5,10.0)"
         assert schemas["particle_count"] == "int(50,1000)"
-        assert re.search(r'(?m)^version:\s*"0\.1\.[2-9]"', config_text)
+        assert re.search(r'(?m)^version:\s*"0\.1\.(?:[2-9]|\d{2,})"', config_text)
         for key in expected_options:
             assert re.search(rf"(?m)^\s+{key}:\s*$", en_text)
             assert re.search(rf"(?m)^\s+{key}:\s*$", fr_text)
