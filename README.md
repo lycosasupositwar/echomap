@@ -19,10 +19,12 @@ EchoMap est distribué via un dépôt d'Add-on natif Home Assistant :
 ## Fonctionnalités actuelles
 
 - **Auto-découverte Home Assistant (`discovery.py`)** :
-  - Détection automatique des étages (`floor_registry`), pièces (`area_registry`), capteurs d'ouverture (`binary_sensor.*` porte/fenêtre), capteurs ESPHome CSI/FTM et prises connectées Zigbee (regroupées par nom propre d'appareil, ex. `Prise_Buanderie`, `Prise_télé`).
+  - Détection automatique des étages (`floor_registry`), pièces (`area_registry`), capteurs d'ouverture (`binary_sensor.*` porte/fenêtre), capteurs ESPHome CSI/FTM (liste blanche stricte excluant les écrans NSPanel, diagnostics et vannes thermostatiques) et prises connectées Zigbee (regroupées par nom propre d'appareil, hors bridge Zigbee2MQTT).
   - Collecte non bloquante de la topologie LQI Zigbee2MQTT (`<z2m_base_topic>/bridge/request/networkmap` & `bridge/response/networkmap`, avec repli sur les attributs `linkquality`) et ZHA.
   - Génération automatique d'un plan rectangulaire initial par étage et positionnement anti-empilement des nœuds.
-  - Entités de diagnostic dédiées : connectivité moteur (`binary_sensor`), mode actif (`demo` / `live` / `offline`), compteurs de nœuds/portes/prises sans étage, `device_tracker.*` et occupation par pièce.
+  - Entités de diagnostic dédiées : connectivité moteur (`binary_sensor`), mode actif (`demo` / `live` / `offline`), statut d'occupation du logement (`house_occupancy_status`), compteurs de nœuds/portes/prises sans étage, `device_tracker.*` et occupation par pièce.
+- **Suivi des résidents & portes d'entrée configurables** :
+  - Association automatique des cibles aux résidents (`person.*` / `device_tracker.*` mobiles, configurable via `tracked_people`), corrélation d'arrivée sur les portes d'entrée sélectionnées (`entry_door_sensors`), bandeau des résidents sur la carte et durcissement anti-faux-positifs lorsque le logement est confirmé vide.
 - **Cartographie multi-étages 2.5D/3D** :
   - Gestion multi-niveaux (*Cave*, *RDC*, *1er étage*, etc.) avec prise en compte de l'atténuation de dalle inter-étages (`slab_attenuation_db`), portails d'escalier (`stairs`) et bascule **2D / 3D isométrique** directement sur la carte.
 - **Édition interactive directe sur la carte (`echomap-card.js`)** :
@@ -105,8 +107,33 @@ Le composant externe [`esphome/components/csi_ftm_node`](esphome/components/csi_
 - **LOLIN / Wemos ESP32-S2 Mini** : [esphome/examples/echomap-esp32-s2-mini.yaml](esphome/examples/echomap-esp32-s2-mini.yaml)
 - **Modèle de secrets** : [esphome/examples/secrets.yaml.example](esphome/examples/secrets.yaml.example)
 
+### Gestion des secrets ESPHome (`secrets.yaml`)
+
+Les configurations d'exemple dans `esphome/examples/` utilisent des références `!secret` afin de ne jamais stocker vos mots de passe en clair dans les fichiers YAML des nœuds.
+
+1. **Ouvrir ou créer `secrets.yaml`** :
+   - **Depuis le tableau de bord ESPHome (Home Assistant)** : cliquez sur le bouton **SECRETS** en haut à droite (qui édite directement `/config/esphome/secrets.yaml`).
+   - **En ligne de commande / éditeur de fichiers** : copiez [esphome/examples/secrets.yaml.example](esphome/examples/secrets.yaml.example) vers `/config/esphome/secrets.yaml`.
+2. **Renseigner les 4 clés attendues** :
+   ```yaml
+   wifi_ssid: "MonReseauWiFi"
+   wifi_password: "MotDePasseWiFiTresSecurise"
+   api_encryption_key: "COLLER_VOTRE_CLE_BASE64_32_OCTETS_ICI="
+   ota_password: "MotDePasseOTAEchoMap"
+   ```
+3. **Générer une clé `api_encryption_key` valide (32 octets en base64)** :
+   - Automatique lors de la création d'un appareil dans le tableau de bord ESPHome, ou via terminal :
+     ```bash
+     openssl rand -base64 32
+     ```
+     *(ou avec Python : `python3 -c "import os, base64; print(base64.b64encode(os.urandom(32)).decode())"`)*
+4. **Bonnes pratiques** :
+   - Ne versionnez jamais `secrets.yaml` dans un dépôt Git (gardez uniquement `secrets.yaml.example`).
+   - Un même fichier `/config/esphome/secrets.yaml` est partagé par tous vos nœuds ESP32 EchoMap ; si vous préférez une clé API distincte par nœud, créez des clés dédiées (ex. `api_encryption_key_salon`, `api_encryption_key_etage`) et référencez-les dans chaque YAML.
+   - Si vous utilisez déjà d'autres noms de clés dans votre `secrets.yaml` existant, adaptez simplement les lignes `!secret ...` dans la copie de votre YAML de nœud.
+
 ### Flasher un nœud en 3 étapes
 
-1. Copiez [esphome/examples/secrets.yaml.example](esphome/examples/secrets.yaml.example) vers `secrets.yaml` dans votre dossier ESPHome (`/config/esphome/secrets.yaml`) et renseignez vos identifiants Wi-Fi / clé API / mot de passe OTA.
+1. Vérifiez que votre `/config/esphome/secrets.yaml` contient bien `wifi_ssid`, `wifi_password`, `api_encryption_key` et `ota_password` (voir la section ci-dessus).
 2. Copiez le fichier YAML correspondant à votre carte (ex. [esphome/examples/echomap-esp32-s3.yaml](esphome/examples/echomap-esp32-s3.yaml)), adaptez les `substitutions:` (`node_name`, `friendly_name`, `room_name`) pour la pièce cible (le composant `csi_ftm_node` est chargé automatiquement depuis `github://lycosasupositwar/echomap@main`).
 3. Compilez et flashez le nœud en USB depuis le tableau de bord ESPHome (ou `esphome run echomap-esp32-s3.yaml`), puis assignez l'appareil ESPHome créé à sa pièce dans Home Assistant.
