@@ -1,5 +1,6 @@
 #include "csi_ftm_node.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -24,6 +25,20 @@ void CsiFtmNode::setup() {
   this->sample_count_ = 0;
 
 #ifdef USE_ESP_IDF
+  if (this->ftm_responder_) {
+    this->setup_ftm_responder_ap();
+  }
+
+  if (this->peer_only_) {
+    // Enable promiscuous RX so CSI packets directly from peer ESP32s are captured
+    // without going through the router (box).
+    esp_err_t prom_err = esp_wifi_set_promiscuous(true);
+    if (prom_err != ESP_OK) {
+      ESP_LOGW(TAG, "esp_wifi_set_promiscuous(true) failed: %s",
+               esp_err_to_name(prom_err));
+    }
+  }
+
   wifi_csi_config_t csi_config{};
   csi_config.lltf_en = true;
   csi_config.htltf_en = true;
@@ -109,10 +124,19 @@ void CsiFtmNode::update() {
     }
   }
 
-#if defined(USE_ESP_IDF) && defined(CONFIG_ESP_WIFI_FTM_ENABLE)
-  if (this->ftm_enabled_ && this->has_ftm_peer_mac_) {
+#if defined(USE_ESP_IDF)
+  if (this->ftm_responder_) {
+    wifi_mode_t current_mode = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&current_mode) == ESP_OK &&
+        current_mode != WIFI_MODE_APSTA) {
+      this->setup_ftm_responder_ap();
+    }
+  }
+#ifdef CONFIG_ESP_WIFI_FTM_ENABLE
+  if (this->ftm_enabled_ && (this->has_ftm_peer_mac_ || !this->peer_macs_.empty())) {
     this->trigger_ftm_session();
   }
+#endif
 #endif
 }
 
@@ -123,6 +147,17 @@ void CsiFtmNode::dump_config() {
   ESP_LOGCONFIG(TAG, "  CSI Initialized: %s",
                 this->csi_initialized_ ? "YES" : "NO");
   ESP_LOGCONFIG(TAG, "  FTM Enabled: %s", this->ftm_enabled_ ? "YES" : "NO");
+  ESP_LOGCONFIG(TAG, "  Peer-Only CSI/FTM (ignore router/box): %s",
+                this->peer_only_ ? "YES" : "NO");
+  ESP_LOGCONFIG(TAG, "  Peer MACs configured: %u",
+                static_cast<unsigned>(this->peer_macs_.size()));
+  ESP_LOGCONFIG(TAG, "  FTM Responder SoftAP: %s",
+                this->ftm_responder_initialized_ ? "YES" : "NO");
+  if (this->ftm_responder_initialized_) {
+    ESP_LOGCONFIG(TAG, "  SoftAP MAC (use in peer_macs on other ESP32s): %02X:%02X:%02X:%02X:%02X:%02X",
+                  this->softap_mac_[0], this->softap_mac_[1], this->softap_mac_[2],
+                  this->softap_mac_[3], this->softap_mac_[4], this->softap_mac_[5]);
+  }
 }
 
 float CsiFtmNode::compute_sliding_variance(
@@ -195,6 +230,67 @@ float CsiFtmNode::compute_low_freq_energy(
 }
 
 #ifdef USE_ESP_IDF
+bool CsiFtmNode::is_allowed_peer_mac(const uint8_t mac[6]) const {
+  if (!this->peer_only_) {
+    return true;
+  }
+  if (this->has_ftm_peer_mac_ &&
+      std::memcmp(mac, this->ftm_peer_mac_.data(), 6) == 0) {
+    return true;
+  }
+  for (const auto &peer : this->peer_macs_) {
+    if (std::memcmp(mac, peer.data(), 6) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void CsiFtmNode::setup_ftm_responder_ap() {
+  uint8_t primary_ch = this->peer_channel_;
+  wifi_second_chan_t second_ch = WIFI_SECOND_CHAN_NONE;
+  if (primary_ch == 0) {
+    if (esp_wifi_get_channel(&primary_ch, &second_ch) != ESP_OK || primary_ch == 0) {
+      primary_ch = 1;
+    }
+  }
+
+  esp_err_t mode_err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+  if (mode_err != ESP_OK) {
+    ESP_LOGW(TAG, "esp_wifi_set_mode(WIFI_MODE_APSTA) failed: %s",
+             esp_err_to_name(mode_err));
+    return;
+  }
+
+  wifi_config_t ap_cfg{};
+  const std::size_t ssid_len =
+      std::min<std::size_t>(this->responder_ssid_.size(), sizeof(ap_cfg.ap.ssid) - 1);
+  std::memcpy(ap_cfg.ap.ssid, this->responder_ssid_.data(), ssid_len);
+  ap_cfg.ap.ssid_len = static_cast<uint8_t>(ssid_len);
+  ap_cfg.ap.channel = primary_ch;
+  ap_cfg.ap.authmode = WIFI_AUTH_OPEN;
+  ap_cfg.ap.ssid_hidden = 1;
+  ap_cfg.ap.max_connection = 0;  // Dedicated FTM/CSI peer beacon only; no STA clients.
+#ifdef CONFIG_ESP_WIFI_FTM_ENABLE
+  ap_cfg.ap.ftm_responder = true;
+#endif
+
+  esp_err_t cfg_err = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
+  if (cfg_err != ESP_OK) {
+    ESP_LOGW(TAG, "esp_wifi_set_config(WIFI_IF_AP) failed: %s",
+             esp_err_to_name(cfg_err));
+    return;
+  }
+
+  if (esp_wifi_get_mac(WIFI_IF_AP, this->softap_mac_.data()) == ESP_OK) {
+    this->ftm_responder_initialized_ = true;
+    ESP_LOGI(TAG, "FTM Responder SoftAP active on ch %u (MAC %02X:%02X:%02X:%02X:%02X:%02X)",
+             primary_ch, this->softap_mac_[0], this->softap_mac_[1],
+             this->softap_mac_[2], this->softap_mac_[3], this->softap_mac_[4],
+             this->softap_mac_[5]);
+  }
+}
+
 void IRAM_ATTR CsiFtmNode::wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info) {
   auto *self = static_cast<CsiFtmNode *>(ctx);
   if (self != nullptr && info != nullptr) {
@@ -204,6 +300,9 @@ void IRAM_ATTR CsiFtmNode::wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info) {
 
 void CsiFtmNode::handle_csi_packet(const wifi_csi_info_t *info) {
   if (info->buf == nullptr || info->len < 2) {
+    return;
+  }
+  if (!this->is_allowed_peer_mac(info->mac)) {
     return;
   }
 
@@ -231,9 +330,25 @@ void CsiFtmNode::handle_csi_packet(const wifi_csi_info_t *info) {
 
 #ifdef CONFIG_ESP_WIFI_FTM_ENABLE
 void CsiFtmNode::trigger_ftm_session() {
+  std::array<uint8_t, 6> target_mac{};
+  if (!this->peer_macs_.empty()) {
+    target_mac = this->peer_macs_[this->ftm_peer_index_ % this->peer_macs_.size()];
+    this->ftm_peer_index_ = (this->ftm_peer_index_ + 1) % this->peer_macs_.size();
+  } else if (this->has_ftm_peer_mac_) {
+    target_mac = this->ftm_peer_mac_;
+  } else {
+    return;
+  }
+
+  uint8_t ch = this->peer_channel_;
+  if (ch == 0) {
+    wifi_second_chan_t second_ch = WIFI_SECOND_CHAN_NONE;
+    esp_wifi_get_channel(&ch, &second_ch);
+  }
+
   wifi_ftm_initiator_cfg_t ftm_cfg{};
-  std::memcpy(ftm_cfg.resp_mac, this->ftm_peer_mac_.data(), 6);
-  ftm_cfg.channel = 0;
+  std::memcpy(ftm_cfg.resp_mac, target_mac.data(), 6);
+  ftm_cfg.channel = ch;
   ftm_cfg.frm_count = this->ftm_frame_count_;
   ftm_cfg.burst_period = this->ftm_burst_period_;
   ftm_cfg.use_get_report_api = false;

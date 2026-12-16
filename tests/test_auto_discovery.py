@@ -1497,3 +1497,135 @@ def test_hub_apply_overrides_never_resurrects_nspanel_and_radiator_switches_filt
     merged = hub.ingest_snapshot({"mode": "live", "nodes": [{"id": "Prise Salon", "x": 1.0, "y": 1.0}]})
     assert [n["id"] for n in merged["nodes"]] == ["Prise Salon"]
     assert merged["nodes"][0]["x"] == 4.2
+
+
+def test_powered_off_esp32_unavailable_and_csi_ttl_clear_targets() -> None:
+    from custom_components.echomap import _build_csi_ingest_payload
+    from echomap_engine.engine import LiveIngestionPipeline
+
+    # When ESP32 goes unavailable, HA emits unavailable_sensors instead of silently dropping it.
+    unavail_payload = _build_csi_ingest_payload(
+        "sensor.esp32_salon_csi_variance", _FakeState("sensor.esp32_salon_csi_variance", "unavailable")
+    )
+    assert unavail_payload == {"unavailable_sensors": ["sensor.esp32_salon_csi_variance"]}
+
+    pipeline = LiveIngestionPipeline(csi_ttl_seconds=20.0)
+    pipeline.ingest(
+        {
+            "timestamp": 1000.0,
+            "rooms": [{"area_id": "salon", "name": "Salon", "floor_id": "rdc"}],
+            "nodes": [
+                {"id": "sensor.esp32_salon_csi_variance", "entity_id": "sensor.esp32_salon_csi_variance", "area_id": "salon", "floor_id": "rdc", "kind": "csi"},
+                {"id": "Prise Salon", "entity_id": "sensor.prise_salon_power", "area_id": "salon", "floor_id": "rdc", "kind": "plug"},
+            ],
+            "csi_samples": {"sensor.esp32_salon_csi_variance": 0.9},
+        }
+    )
+    snap_active = pipeline.step(timestamp=1001.0)
+    assert len(snap_active["targets"]) >= 1
+
+    # Powering off ESP32 sends unavailable_sensors -> CSI immediately purged, target expires after inactivity timeout.
+    pipeline.ingest({"timestamp": 1002.0, "unavailable_sensors": ["sensor.esp32_salon_csi_variance"]})
+    assert "sensor.esp32_salon_csi_variance" not in pipeline._csi_node_samples
+    snap_after_timeout = pipeline.step(timestamp=1025.0)
+    assert snap_after_timeout["targets"] == []
+
+    # Even without unavailable_sensors, silent ESP32 expires via csi_ttl_seconds and target clears.
+    pipeline.ingest({"timestamp": 2000.0, "csi_samples": {"sensor.esp32_salon_csi_variance": 0.9}})
+    assert len(pipeline.step(timestamp=2001.0)["targets"]) >= 1
+    pipeline.step(timestamp=2025.0)  # TTL (20s) expires CSI
+    assert "sensor.esp32_salon_csi_variance" not in pipeline._csi_node_samples
+    snap_ttl_cleared = pipeline.step(timestamp=2045.0)  # inactivity_timeout_s (15s) expires target
+    assert snap_ttl_cleared["targets"] == []
+
+
+def test_detection_thresholds_and_instant_target_disappearance() -> None:
+    from echomap_engine.engine import LiveIngestionPipeline
+
+    pipeline = LiveIngestionPipeline()
+    pipeline.ingest(
+        {
+            "timestamp": 100.0,
+            "rooms": [{"area_id": "salon", "name": "Salon", "floor_id": "rdc"}],
+            "nodes": [
+                {"id": "sensor.esp32_salon_csi_variance", "entity_id": "sensor.esp32_salon_csi_variance", "area_id": "salon", "floor_id": "rdc", "kind": "csi"},
+                {"id": "Prise Salon", "entity_id": "sensor.prise_salon_power", "area_id": "salon", "floor_id": "rdc", "kind": "plug"},
+            ],
+            "detection_thresholds": {
+                "csi_presence_threshold": 0.5,
+                "csi_breathing_threshold": 0.4,
+                "ftm_delta_threshold_m": 0.4,
+                "lqi_delta_threshold": 10.0,
+                "plug_power_threshold_w": 25.0,
+                "inactivity_timeout_seconds": 0.0,
+            },
+            # Below threshold (0.3 < 0.5) -> no target spawned
+            "csi_samples": {"sensor.esp32_salon_csi_variance": 0.3},
+        }
+    )
+    snap_below = pipeline.step(timestamp=101.0)
+    assert snap_below["targets"] == []
+    assert snap_below["detection_thresholds"]["csi_presence_threshold"] == 0.5
+    assert snap_below["detection_thresholds"]["inactivity_timeout_seconds"] == 0.0
+
+    # Above threshold -> target spawns
+    snap_above = pipeline.ingest(
+        {"timestamp": 102.0, "csi_samples": {"sensor.esp32_salon_csi_variance": 0.9}}
+    )
+    assert len(snap_above["targets"]) >= 1
+
+    # Signal drops below threshold with inactivity_timeout_seconds=0.0 -> INSTANT disappearance (same second)
+    snap_cleared = pipeline.ingest(
+        {"timestamp": 102.5, "csi_samples": {"sensor.esp32_salon_csi_variance": 0.0}}
+    )
+    assert snap_cleared["targets"] == []
+
+    # Even with inactivity_timeout_seconds=30.0, unavailable_sensors clears immediately (0s)
+    pipeline.ingest(
+        {
+            "timestamp": 200.0,
+            "detection_thresholds": {"inactivity_timeout_seconds": 30.0},
+            "csi_samples": {"sensor.esp32_salon_csi_variance": 0.9},
+        }
+    )
+    assert len(pipeline.step(timestamp=201.0)["targets"]) >= 1
+    snap_unavail = pipeline.ingest(
+        {"timestamp": 201.5, "unavailable_sensors": ["sensor.esp32_salon_csi_variance"]}
+    )
+    assert snap_unavail["targets"] == []
+
+
+def test_csi_ftm_only_mode_ignores_zigbee_plugs_and_lqi() -> None:
+    from echomap_engine.engine import LiveIngestionPipeline
+
+    pipeline = LiveIngestionPipeline()
+    snap = pipeline.ingest(
+        {
+            "timestamp": 100.0,
+            "detection_thresholds": {"csi_ftm_only": True, "inactivity_timeout_seconds": 0.0},
+            "rooms": [{"area_id": "salon", "name": "Salon", "floor_id": "rdc"}],
+            "nodes": [
+                {"id": "sensor.esp32_salon_csi_variance", "entity_id": "sensor.esp32_salon_csi_variance", "area_id": "salon", "floor_id": "rdc", "kind": "csi"},
+                {"id": "sensor.esp32_cuisine_csi_variance", "entity_id": "sensor.esp32_cuisine_csi_variance", "area_id": "salon", "floor_id": "rdc", "kind": "csi"},
+                {"id": "Prise Salon", "entity_id": "sensor.prise_salon_power", "area_id": "salon", "floor_id": "rdc", "kind": "plug"},
+            ],
+            "lqi_matrix": {"Prise Salon|Prise Cuisine": 180.0},
+            "plug_states": [{"entity_id": "sensor.prise_salon_power", "area_id": "salon", "power_w": 120.0}],
+            "ftm_distances": {"sensor.esp32_salon_csi_variance|sensor.esp32_cuisine_csi_variance": 4.2},
+            "csi_samples": {"sensor.esp32_salon_csi_variance": 0.9},
+        }
+    )
+    node_ids = [n["id"] for n in snap["nodes"]]
+    assert "Prise Salon" not in node_ids
+    assert set(node_ids) == {
+        "sensor.esp32_cuisine_csi_variance",
+        "sensor.esp32_salon_csi_variance",
+    }
+    assert snap["detection_thresholds"]["csi_ftm_only"] is True
+    assert len(snap["targets"]) >= 1
+
+    # When CSI stops, plug power (120W) must NOT keep target alive in csi_ftm_only mode.
+    snap_clear = pipeline.ingest(
+        {"timestamp": 101.0, "csi_samples": {"sensor.esp32_salon_csi_variance": 0.0}}
+    )
+    assert snap_clear["targets"] == []

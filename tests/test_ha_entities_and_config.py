@@ -29,15 +29,28 @@ from custom_components.echomap.config_flow import (
 )
 from custom_components.echomap.const import (
     CONF_AUTO_DISCOVER,
+    CONF_CSI_BREATHING_THRESHOLD,
+    CONF_CSI_FTM_ONLY,
+    CONF_CSI_PRESENCE_THRESHOLD,
     CONF_CSI_SENSORS,
     CONF_DETERMINISTIC_ENTITIES,
     CONF_ENGINE_URL,
     CONF_ENTRY_DOOR_SENSORS,
     CONF_EXCLUDED_ENTITIES,
+    CONF_FTM_DELTA_THRESHOLD_M,
+    CONF_INACTIVITY_TIMEOUT_SECONDS,
+    CONF_LQI_DELTA_THRESHOLD,
+    CONF_PLUG_POWER_THRESHOLD_W,
     CONF_POLL_INTERVAL,
     CONF_ROOM_ENTITIES,
     CONF_TRACKED_PEOPLE,
     DATA_DETERMINISTIC_UNSUB,
+    DEFAULT_CSI_BREATHING_THRESHOLD,
+    DEFAULT_CSI_PRESENCE_THRESHOLD,
+    DEFAULT_FTM_DELTA_THRESHOLD_M,
+    DEFAULT_INACTIVITY_TIMEOUT_SECONDS,
+    DEFAULT_LQI_DELTA_THRESHOLD,
+    DEFAULT_PLUG_POWER_THRESHOLD_W,
     DATA_ENTRIES,
     DATA_FRONTEND_REGISTERED,
     DATA_HUB,
@@ -260,6 +273,7 @@ def test_options_flow_init_validation_and_normalization() -> None:
         assert saved["data"] == {
             CONF_POLL_INTERVAL: 0.2,
             CONF_AUTO_DISCOVER: True,
+            CONF_CSI_FTM_ONLY: False,
             CONF_EXCLUDED_ENTITIES: [],
             CONF_ROOM_ENTITIES: ["salon", "cuisine"],
             CONF_DETERMINISTIC_ENTITIES: [
@@ -269,6 +283,12 @@ def test_options_flow_init_validation_and_normalization() -> None:
             CONF_CSI_SENSORS: ["sensor.esp32_1"],
             CONF_ENTRY_DOOR_SENSORS: [],
             CONF_TRACKED_PEOPLE: [],
+            CONF_CSI_PRESENCE_THRESHOLD: DEFAULT_CSI_PRESENCE_THRESHOLD,
+            CONF_CSI_BREATHING_THRESHOLD: DEFAULT_CSI_BREATHING_THRESHOLD,
+            CONF_FTM_DELTA_THRESHOLD_M: DEFAULT_FTM_DELTA_THRESHOLD_M,
+            CONF_LQI_DELTA_THRESHOLD: DEFAULT_LQI_DELTA_THRESHOLD,
+            CONF_PLUG_POWER_THRESHOLD_W: DEFAULT_PLUG_POWER_THRESHOLD_W,
+            CONF_INACTIVITY_TIMEOUT_SECONDS: DEFAULT_INACTIVITY_TIMEOUT_SECONDS,
         }
 
     asyncio.run(_run())
@@ -632,12 +652,19 @@ def test_hassfest_manifest_translations_and_bundle_parity() -> None:
     assert set(strings["options"]["step"]["init"]["data"].keys()) == {
         CONF_POLL_INTERVAL,
         CONF_AUTO_DISCOVER,
+        CONF_CSI_FTM_ONLY,
         CONF_EXCLUDED_ENTITIES,
         CONF_ROOM_ENTITIES,
         CONF_DETERMINISTIC_ENTITIES,
         CONF_CSI_SENSORS,
         CONF_ENTRY_DOOR_SENSORS,
         CONF_TRACKED_PEOPLE,
+        CONF_CSI_PRESENCE_THRESHOLD,
+        CONF_CSI_BREATHING_THRESHOLD,
+        CONF_FTM_DELTA_THRESHOLD_M,
+        CONF_LQI_DELTA_THRESHOLD,
+        CONF_PLUG_POWER_THRESHOLD_W,
+        CONF_INACTIVITY_TIMEOUT_SECONDS,
     }
 
     referenced_errors = set(

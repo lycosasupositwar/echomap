@@ -132,6 +132,51 @@ Les configurations d'exemple dans `esphome/examples/` utilisent des références
    - Un même fichier `/config/esphome/secrets.yaml` est partagé par tous vos nœuds ESP32 EchoMap ; si vous préférez une clé API distincte par nœud, créez des clés dédiées (ex. `api_encryption_key_salon`, `api_encryption_key_etage`) et référencez-les dans chaque YAML.
    - Si vous utilisez déjà d'autres noms de clés dans votre `secrets.yaml` existant, adaptez simplement les lignes `!secret ...` dans la copie de votre YAML de nœud.
 
+### Mode ESP32 ↔ ESP32 direct (CSI + FTM sans la box)
+
+Pour éviter de dépendre de la box Wi-Fi (qui ne supporte généralement pas IEEE 802.11mc FTM), `csi_ftm_node` propose un mode pair-à-pair direct entre vos ESP32 tout en gardant la connexion STA vers Home Assistant :
+
+- **`ftm_responder: true`** : **crée automatiquement le SoftAP** (`WIFI_MODE_APSTA`, caché, `max_connection: 0`, `ftm_responder = true`) sur le même canal Wi-Fi que votre box — aucun bloc `ap:` manuel n'est nécessaire sous `wifi:`. Ajoutez simplement `CONFIG_ESP_WIFI_SOFTAP_SUPPORT: "y"` dans `sdkconfig_options`.
+- **`responder_ssid`** : nom interne du SoftAP caché de cette carte (ex. `"echomap-salon"`), différent sur chaque ESP32.
+- **`peer_only: true`** + **`peer_macs: [...]`** : active l'écoute directe et **filtre le CSI + le FTM uniquement sur les adresses MAC SoftAP des autres ESP32 pairs** (les paquets de la box sont ignorés).
+
+#### Mise en place des SoftAP entre 2+ ESP32 (en 3 étapes)
+1. **1er flash (USB)** : activez `ftm_responder: true` et un `responder_ssid` unique sur chaque ESP32 (avec `CONFIG_ESP_WIFI_SOFTAP_SUPPORT: "y"` dans `sdkconfig_options`).
+2. **Récupérer chaque SoftAP MAC** : ouvrez les **Logs** de chaque ESP32 dans ESPHome et relevez la ligne affichée dès la connexion Wi-Fi :
+   ```text
+   [I][csi_ftm_node]: FTM Responder SoftAP active on ch 6 (MAC AA:BB:CC:DD:EE:01)
+   ```
+   *(Attention : la **SoftAP MAC** est généralement égale à la STA MAC + 1 sur le dernier octet ; utilisez bien celle affichée par `csi_ftm_node`.)*
+3. **Croiser les adresses (`peer_macs`) et flasher en OTA** : mettez la SoftAP MAC de l'ESP32 #2 dans `peer_macs:` de l'ESP32 #1 (et inversement), activez `peer_only: true` et `ftm_enabled: true`, puis mettez à jour en OTA.
+
+```yaml
+esp32:
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_ESP_WIFI_CSI_ENABLED: "y"
+      CONFIG_ESP_WIFI_FTM_ENABLE: "y"
+      CONFIG_ESP_WIFI_FTM_INITIATOR_SUPPORT: "y"
+      CONFIG_ESP_WIFI_FTM_RESPONDER_SUPPORT: "y"
+      CONFIG_ESP_WIFI_SOFTAP_SUPPORT: "y"
+
+csi_ftm_node:
+  update_interval: 500ms
+  sample_window_size: 32
+  ftm_responder: true            # Crée automatiquement le SoftAP FTM Responder sur le canal de la box
+  responder_ssid: "echomap-salon"
+  peer_only: true                # Ignore les trames de la box, ne garde que les ESP32 ci-dessous
+  ftm_enabled: true              # Mesure FTM en round-robin vers les pairs listés
+  peer_macs:
+    - "AA:BB:CC:DD:EE:02"        # SoftAP MAC de l'ESP32 pair #2 (relevée dans ses logs)
+  variance_sensor:
+    name: "${room_name} CSI Variance"
+  low_freq_energy_sensor:
+    name: "${room_name} CSI Respiration"
+  ftm_distance_sensor:
+    name: "${room_name} FTM Distance"
+```
+
 ### Flasher un nœud en 3 étapes
 
 1. Vérifiez que votre `/config/esphome/secrets.yaml` contient bien `wifi_ssid`, `wifi_password`, `api_encryption_key` et `ota_password` (voir la section ci-dessus).
