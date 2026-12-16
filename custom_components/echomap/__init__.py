@@ -59,11 +59,18 @@ except ImportError:  # pragma: no cover - lightweight fallback for unit tests
 
 from .const import (
     CONF_AUTO_DISCOVER,
+    CONF_CSI_BREATHING_THRESHOLD,
+    CONF_CSI_FTM_ONLY,
+    CONF_CSI_PRESENCE_THRESHOLD,
     CONF_CSI_SENSORS,
     CONF_DETERMINISTIC_ENTITIES,
     CONF_ENGINE_URL,
     CONF_ENTRY_DOOR_SENSORS,
     CONF_EXCLUDED_ENTITIES,
+    CONF_FTM_DELTA_THRESHOLD_M,
+    CONF_INACTIVITY_TIMEOUT_SECONDS,
+    CONF_LQI_DELTA_THRESHOLD,
+    CONF_PLUG_POWER_THRESHOLD_W,
     CONF_POLL_INTERVAL,
     CONF_ROOM_ENTITIES,
     CONF_TRACKED_PEOPLE,
@@ -72,8 +79,15 @@ from .const import (
     DATA_FRONTEND_REGISTERED,
     DATA_HUB,
     DEFAULT_AUTO_DISCOVER,
+    DEFAULT_CSI_BREATHING_THRESHOLD,
+    DEFAULT_CSI_FTM_ONLY,
+    DEFAULT_CSI_PRESENCE_THRESHOLD,
     DEFAULT_ENGINE_URL,
+    DEFAULT_FTM_DELTA_THRESHOLD_M,
+    DEFAULT_INACTIVITY_TIMEOUT_SECONDS,
+    DEFAULT_LQI_DELTA_THRESHOLD,
     DEFAULT_LQI_POLL_INTERVAL,
+    DEFAULT_PLUG_POWER_THRESHOLD_W,
     DEFAULT_POLL_INTERVAL_SECONDS,
     DOMAIN,
     FRONTEND_CARD_URL,
@@ -254,6 +268,8 @@ def _build_csi_ingest_payload(
     if not entity_id or new_state is None:
         return None
     state_val = str(getattr(new_state, "state", "") or "").strip()
+    if state_val.lower() in {"", "unavailable", "unknown"}:
+        return {"unavailable_sensors": [str(entity_id)]}
     try:
         numeric = float(state_val)
     except ValueError:
@@ -301,6 +317,38 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     manual_csi = list(entry_options.get(CONF_CSI_SENSORS, []) or [])
     entry_door_sensors = list(entry_options.get(CONF_ENTRY_DOOR_SENSORS, []) or [])
     tracked_people = list(entry_options.get(CONF_TRACKED_PEOPLE, []) or [])
+    detection_thresholds = {
+        CONF_CSI_FTM_ONLY: bool(
+            entry_options.get(CONF_CSI_FTM_ONLY, DEFAULT_CSI_FTM_ONLY)
+        ),
+        CONF_CSI_PRESENCE_THRESHOLD: float(
+            entry_options.get(
+                CONF_CSI_PRESENCE_THRESHOLD, DEFAULT_CSI_PRESENCE_THRESHOLD
+            )
+        ),
+        CONF_CSI_BREATHING_THRESHOLD: float(
+            entry_options.get(
+                CONF_CSI_BREATHING_THRESHOLD, DEFAULT_CSI_BREATHING_THRESHOLD
+            )
+        ),
+        CONF_FTM_DELTA_THRESHOLD_M: float(
+            entry_options.get(CONF_FTM_DELTA_THRESHOLD_M, DEFAULT_FTM_DELTA_THRESHOLD_M)
+        ),
+        CONF_LQI_DELTA_THRESHOLD: float(
+            entry_options.get(CONF_LQI_DELTA_THRESHOLD, DEFAULT_LQI_DELTA_THRESHOLD)
+        ),
+        CONF_PLUG_POWER_THRESHOLD_W: float(
+            entry_options.get(
+                CONF_PLUG_POWER_THRESHOLD_W, DEFAULT_PLUG_POWER_THRESHOLD_W
+            )
+        ),
+        CONF_INACTIVITY_TIMEOUT_SECONDS: float(
+            entry_options.get(
+                CONF_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_INACTIVITY_TIMEOUT_SECONDS
+            )
+        ),
+    }
+    hub.set_detection_thresholds(detection_thresholds)
 
     active_entity_unsubs: list[Callable[[], None]] = []
 

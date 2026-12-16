@@ -27,16 +27,30 @@
         "data": {
           "poll_interval": "Intervalle de rafraîchissement (secondes)",
           "auto_discover": "Découvrir automatiquement les pièces et capteurs HA",
+          "csi_ftm_only": "Mode ESP32 Wi-Fi CSI/FTM uniquement (ignorer prises/LQI Zigbee)",
           "excluded_entities": "Entités exclues de l'auto-découverte",
           "room_entities": "Entités de pièces ou sous-zones",
           "deterministic_entities": "Portes, fenêtres ou prises Zigbee",
           "csi_sensors": "Capteurs Wi-Fi CSI",
           "entry_door_sensors": "Capteurs de porte d'entrée / garage (optionnel)",
-          "tracked_people": "Résidents / traceurs mobiles suivis (optionnel)"
+          "tracked_people": "Résidents / traceurs mobiles suivis (optionnel)",
+          "csi_presence_threshold": "Seuil de présence Wi-Fi CSI",
+          "csi_breathing_threshold": "Seuil de respiration statique Wi-Fi CSI",
+          "ftm_delta_threshold_m": "Seuil de variation distance Wi-Fi FTM (m)",
+          "lqi_delta_threshold": "Seuil de chute LQI Zigbee",
+          "plug_power_threshold_w": "Seuil de puissance prise connectée (W)",
+          "inactivity_timeout_seconds": "Délai de disparition sans signal (secondes, 0 = instantané)"
         },
         "data_description": {
+          "csi_ftm_only": "Lorsqu'activé, seuls les nœuds ESP32 Wi-Fi CSI/FTM sont utilisés pour la cartographie RF et la détection de présence (les prises et liens LQI Zigbee sont ignorés).",
           "entry_door_sensors": "Sélectionnez un ou plusieurs capteurs binary_sensor utilisés pour corréler les arrivées. Si vide, les capteurs découverts de type door et garage_door sont utilisés.",
-          "tracked_people": "Sélectionnez les entités person ou device_tracker mobiles pour nommer les cibles et détecter un logement vide. Laissez vide pour l'auto-découverte."
+          "tracked_people": "Sélectionnez les entités person ou device_tracker mobiles pour nommer les cibles et détecter un logement vide. Laissez vide pour l'auto-découverte.",
+          "csi_presence_threshold": "Variance CSI minimale requise pour déclencher une détection de présence Wi-Fi CSI.",
+          "csi_breathing_threshold": "Énergie respiratoire CSI minimale requise pour maintenir une présence statique.",
+          "ftm_delta_threshold_m": "Variation minimale de distance IEEE 802.11mc FTM (en mètres) pour la calibration de présence.",
+          "lqi_delta_threshold": "Chute minimale de LQI Zigbee requise pour détecter une perturbation radio.",
+          "plug_power_threshold_w": "Puissance active minimale (en watts) sur une prise connectée pour confirmer l'occupation d'une pièce.",
+          "inactivity_timeout_seconds": "Délai en secondes avant la disparition d'une personne sans signal. Mettez 0 pour une disparition instantanée."
         }
       }
     },

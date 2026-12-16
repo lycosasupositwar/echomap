@@ -1126,6 +1126,7 @@ class LiveIngestionPipeline:
         particle_count: int = 200,
         calibration_manager: CalibrationManager | None = None,
         seed: int = 42,
+        csi_ttl_seconds: float = 30.0,
     ) -> None:
         self.particle_count = _clamp_int(particle_count, 50, 1000, 200)
         self._calibration = calibration_manager or CalibrationManager()
@@ -1134,11 +1135,21 @@ class LiveIngestionPipeline:
             csi_only_spawn_confirm_steps=1,
             seed=seed,
         )
+        self._csi_ttl_seconds = max(1.0, float(csi_ttl_seconds))
+        self._csi_ftm_only: bool = False
+        self._csi_presence_threshold: float = 0.05
+        self._csi_breathing_threshold: float = float(self._tracker.breathing_threshold)
+        self._ftm_delta_threshold_m: float = 0.35
+        self._lqi_delta_threshold: float = 8.0
+        self._plug_power_threshold_w: float = 15.0
         self._ftm_distances: dict[tuple[str, str], float] = {}
         self._lqi_matrix: dict[tuple[str, str], float] = {}
         self._csi_links: dict[tuple[str, str], float] = {}
+        self._csi_link_timestamps: dict[tuple[str, str], float] = {}
         self._csi_node_samples: dict[str, float] = {}
+        self._csi_node_timestamps: dict[str, float] = {}
         self._radio_links: list[Any] = []
+        self._radio_links_timestamp: float | None = None
         self._door_events: dict[str, dict[str, Any]] = {}
         self._plug_states: dict[str, dict[str, Any]] = {}
         self._rooms: list[dict[str, Any]] = []
@@ -1228,12 +1239,129 @@ class LiveIngestionPipeline:
             if "power_w" not in entry:
                 state_str = str(entry.get("state", "")).strip().lower()
                 if state_str in {"on", "true", "1"}:
-                    entry["power_w"] = float(entry.get("threshold_w") or 20.0)
+                    entry["power_w"] = float(
+                        entry.get("threshold_w") or self._plug_power_threshold_w
+                    )
                 elif state_str in {"off", "false", "0"}:
                     entry["power_w"] = 0.0
+            if "threshold_w" not in entry:
+                entry["threshold_w"] = self._plug_power_threshold_w
             self._plug_states[entity_id] = entry
 
-    def _update_csi(self, raw_csi: Any) -> None:
+    def _apply_detection_thresholds(self, raw_thresholds: Mapping[str, Any]) -> None:
+        if "csi_ftm_only" in raw_thresholds:
+            new_only = bool(raw_thresholds["csi_ftm_only"])
+            if new_only != self._csi_ftm_only:
+                self._csi_ftm_only = new_only
+                if new_only:
+                    self._lqi_matrix.clear()
+                    self._plug_states.clear()
+                    plug_ids = {
+                        nid
+                        for nid, meta in self._ha_node_meta.items()
+                        if str(meta.get("kind") or "").lower() == "plug"
+                    }
+                    for pid in plug_ids:
+                        self._ha_node_ids.discard(pid)
+                        self._ha_node_areas.pop(pid, None)
+                        self._ha_node_floors.pop(pid, None)
+                        self._ha_node_meta.pop(pid, None)
+        if "csi_presence_threshold" in raw_thresholds:
+            val = _extract_numeric(raw_thresholds["csi_presence_threshold"], ("value",))
+            if val is not None:
+                self._csi_presence_threshold = max(0.01, min(5.0, val))
+        if "csi_breathing_threshold" in raw_thresholds:
+            val = _extract_numeric(raw_thresholds["csi_breathing_threshold"], ("value",))
+            if val is not None:
+                self._csi_breathing_threshold = max(0.01, min(5.0, val))
+                self._tracker.breathing_threshold = self._csi_breathing_threshold
+        if "ftm_delta_threshold_m" in raw_thresholds:
+            val = _extract_numeric(raw_thresholds["ftm_delta_threshold_m"], ("value",))
+            if val is not None:
+                self._ftm_delta_threshold_m = max(0.05, min(3.0, val))
+        if "lqi_delta_threshold" in raw_thresholds:
+            val = _extract_numeric(raw_thresholds["lqi_delta_threshold"], ("value",))
+            if val is not None:
+                self._lqi_delta_threshold = max(1.0, min(60.0, val))
+        if "plug_power_threshold_w" in raw_thresholds:
+            val = _extract_numeric(raw_thresholds["plug_power_threshold_w"], ("value",))
+            if val is not None:
+                self._plug_power_threshold_w = max(1.0, min(500.0, val))
+                for p_entry in self._plug_states.values():
+                    p_entry["threshold_w"] = self._plug_power_threshold_w
+        if "inactivity_timeout_seconds" in raw_thresholds:
+            val = _extract_numeric(
+                raw_thresholds["inactivity_timeout_seconds"], ("value",)
+            )
+            if val is not None:
+                self._tracker.inactivity_timeout_s = max(0.0, min(120.0, val))
+        if "csi_ttl_seconds" in raw_thresholds:
+            val = _extract_numeric(raw_thresholds["csi_ttl_seconds"], ("value",))
+            if val is not None:
+                self._csi_ttl_seconds = max(1.0, min(120.0, val))
+
+    def _purge_sensor(self, sensor_id: str) -> None:
+        sid = str(sensor_id or "").strip()
+        if not sid:
+            return
+        self._csi_node_samples.pop(sid, None)
+        self._csi_node_timestamps.pop(sid, None)
+        low_sid = sid.lower()
+        stale_pairs = [
+            pair
+            for pair in self._csi_links
+            if pair[0].lower() == low_sid or pair[1].lower() == low_sid
+        ]
+        for pair in stale_pairs:
+            self._csi_links.pop(pair, None)
+            self._csi_link_timestamps.pop(pair, None)
+        # Immediately clear any track attributed to the unavailable sensor.
+        tracks = getattr(self._tracker, "_tracks", None)
+        if isinstance(tracks, dict):
+            to_drop = [
+                tid
+                for tid, tr in tracks.items()
+                if (low_sid in str(getattr(tr, "primary_sensor", "") or "").lower())
+                or any(
+                    low_sid
+                    in str(
+                        (d.get("sensor") or d.get("sensor_id") or d.get("id") or d)
+                        if isinstance(d, Mapping)
+                        else d
+                    ).lower()
+                    for d in (getattr(tr, "detected_by", None) or ())
+                )
+            ]
+            for tid in to_drop:
+                tracks.pop(tid, None)
+
+    def _expire_stale_csi(self, now_ts: float) -> None:
+        ttl = self._csi_ttl_seconds
+        expired_nodes = [
+            sid
+            for sid, ts_val in self._csi_node_timestamps.items()
+            if (now_ts - ts_val) > ttl
+        ]
+        for sid in expired_nodes:
+            self._csi_node_samples.pop(sid, None)
+            self._csi_node_timestamps.pop(sid, None)
+        expired_links = [
+            pair
+            for pair, ts_val in self._csi_link_timestamps.items()
+            if (now_ts - ts_val) > ttl
+        ]
+        for pair in expired_links:
+            self._csi_links.pop(pair, None)
+            self._csi_link_timestamps.pop(pair, None)
+        if (
+            self._radio_links
+            and self._radio_links_timestamp is not None
+            and (now_ts - self._radio_links_timestamp) > ttl
+        ):
+            self._radio_links = []
+            self._radio_links_timestamp = None
+
+    def _update_csi(self, raw_csi: Any, timestamp: float) -> None:
         if isinstance(raw_csi, Mapping):
             for raw_key, raw_val in raw_csi.items():
                 pair = _parse_pair_key(raw_key)
@@ -1243,11 +1371,21 @@ class LiveIngestionPipeline:
                 if val is None:
                     continue
                 if pair is not None:
-                    self._csi_links[pair] = val
+                    if val <= 0.0:
+                        self._csi_links.pop(pair, None)
+                        self._csi_link_timestamps.pop(pair, None)
+                    else:
+                        self._csi_links[pair] = val
+                        self._csi_link_timestamps[pair] = timestamp
                 else:
                     key_str = str(raw_key).strip()
                     if key_str and not _is_excluded_system_node(key_str):
-                        self._csi_node_samples[key_str] = val
+                        if val <= 0.0:
+                            self._csi_node_samples.pop(key_str, None)
+                            self._csi_node_timestamps.pop(key_str, None)
+                        else:
+                            self._csi_node_samples[key_str] = val
+                            self._csi_node_timestamps[key_str] = timestamp
         elif isinstance(raw_csi, Sequence) and not isinstance(raw_csi, (str, bytes)):
             links: list[Any] = []
             for item in raw_csi:
@@ -1259,11 +1397,17 @@ class LiveIngestionPipeline:
                         item, ("variance", "csi_variance", "intensity", "value")
                     )
                     if val is not None:
-                        self._csi_links[pair] = val
+                        if val <= 0.0:
+                            self._csi_links.pop(pair, None)
+                            self._csi_link_timestamps.pop(pair, None)
+                        else:
+                            self._csi_links[pair] = val
+                            self._csi_link_timestamps[pair] = timestamp
                 else:
                     links.append(dict(item))
             if links:
                 self._radio_links = links
+                self._radio_links_timestamp = timestamp
 
     def _build_live_radio_links(
         self, node_positions: Mapping[str, tuple[float, float]]
@@ -1273,7 +1417,7 @@ class LiveIngestionPipeline:
             return links
 
         for sensor_id, raw_val in sorted(self._csi_node_samples.items()):
-            if raw_val < 0.05:
+            if raw_val < self._csi_presence_threshold:
                 continue
             intensity = min(5.0, max(0.05, raw_val * 4.0))
             matched_node = None
@@ -1581,7 +1725,7 @@ class LiveIngestionPipeline:
             )
             topology_dirty = True
 
-        if "lqi_matrix" in payload:
+        if "lqi_matrix" in payload and not self._csi_ftm_only:
             parsed_lqi = _parse_pair_float_map(payload["lqi_matrix"], ("lqi", "value"))
             self._lqi_matrix.update(
                 {
@@ -1632,6 +1776,8 @@ class LiveIngestionPipeline:
                 nid = str(raw_node.get("id") or raw_node.get("entity_id") or "").strip()
                 if not nid or _is_excluded_system_node(nid) or _is_excluded_system_node(raw_node.get("entity_id")) or _is_excluded_system_node(raw_node.get("name")):
                     continue
+                if self._csi_ftm_only and str(raw_node.get("kind") or "").lower() == "plug":
+                    continue
                 incoming_ids.add(nid)
                 raw_area = raw_node.get("area_id")
                 area_id = str(raw_area).strip() if raw_area else None
@@ -1664,8 +1810,22 @@ class LiveIngestionPipeline:
                 self._tracker.reset()
             topology_dirty = True
 
+        if "detection_thresholds" in payload and isinstance(
+            payload["detection_thresholds"], Mapping
+        ):
+            prev_only = self._csi_ftm_only
+            self._apply_detection_thresholds(payload["detection_thresholds"])
+            if self._csi_ftm_only != prev_only:
+                topology_dirty = True
+
+        if "unavailable_sensors" in payload and isinstance(
+            payload["unavailable_sensors"], Sequence
+        ) and not isinstance(payload["unavailable_sensors"], (str, bytes)):
+            for raw_sid in payload["unavailable_sensors"]:
+                self._purge_sensor(str(raw_sid or ""))
+
         if "csi_samples" in payload:
-            self._update_csi(payload["csi_samples"])
+            self._update_csi(payload["csi_samples"], resolved_ts)
 
         if "entry_door_sensors" in payload and isinstance(
             payload["entry_door_sensors"], Sequence
@@ -1707,7 +1867,7 @@ class LiveIngestionPipeline:
                 room_centroids=room_centroids,
             )
 
-        if "plug_states" in payload:
+        if "plug_states" in payload and not self._csi_ftm_only:
             self._update_plugs(payload["plug_states"])
 
         self._has_data = True
@@ -1716,6 +1876,7 @@ class LiveIngestionPipeline:
     def step(self, timestamp: float | None = None) -> dict[str, Any]:
         """Advance live tracking using the latest ingested map and sensor state."""
         resolved_ts = float(time.time() if timestamp is None else timestamp)
+        self._expire_stale_csi(resolved_ts)
         map_snap = self._last_map_snapshot
         node_positions = {
             str(n["id"]): (float(n["x"]), float(n["y"]))
@@ -1743,7 +1904,7 @@ class LiveIngestionPipeline:
             radio_links=radio_links or None,
             csi_links=adjusted_csi,
             door_events=list(self._door_events.values()) or None,
-            power_plugs=list(self._plug_states.values()) or None,
+            power_plugs=(None if self._csi_ftm_only else (list(self._plug_states.values()) or None)),
             floors=map_snap.get("floors"),
             stairs=map_snap.get("stairs"),
             node_floor_overrides=map_snap.get("node_floor_overrides"),
@@ -1761,6 +1922,15 @@ class LiveIngestionPipeline:
         snapshot["known_people"] = self._identity_manager.known_people
         snapshot["entry_door_sensors"] = list(self._entry_door_sensors)
         snapshot["house_occupancy_status"] = house_status
+        snapshot["detection_thresholds"] = {
+            "csi_ftm_only": self._csi_ftm_only,
+            "csi_presence_threshold": round(self._csi_presence_threshold, 4),
+            "csi_breathing_threshold": round(self._csi_breathing_threshold, 4),
+            "ftm_delta_threshold_m": round(self._ftm_delta_threshold_m, 4),
+            "lqi_delta_threshold": round(self._lqi_delta_threshold, 4),
+            "plug_power_threshold_w": round(self._plug_power_threshold_w, 4),
+            "inactivity_timeout_seconds": round(float(self._tracker.inactivity_timeout_s), 3),
+        }
         return snapshot
 
 

@@ -443,6 +443,7 @@ class EchoMapHub:
         self._registry_unsubs: list[Callable[[], None]] = []
         self._rediscover_task: asyncio.Task[None] | None = None
         self._engine_connected: bool = False
+        self._detection_thresholds: dict[str, Any] = {}
         self._engine_mode: str = "offline"
         self._state_listeners: set[Callable[[], None]] = set()
         self._zigbee_nodes: list[Any] = []
@@ -1082,6 +1083,20 @@ class EchoMapHub:
         self._person_listener_unsub = unsub if callable(unsub) else None
         return unsub if callable(unsub) else (lambda: None)
 
+    def set_detection_thresholds(self, thresholds: Mapping[str, Any] | None) -> None:
+        """Configure detection thresholds to push to the engine."""
+        cleaned: dict[str, Any] = {}
+        if isinstance(thresholds, Mapping):
+            for key, raw in thresholds.items():
+                k = str(key).strip()
+                if k == "csi_ftm_only":
+                    cleaned[k] = bool(raw)
+                    continue
+                val = _parse_finite_float(raw)
+                if val is not None:
+                    cleaned[k] = val
+        self._detection_thresholds = cleaned
+
     def build_context_ingest_payload(self) -> dict[str, Any]:
         """Build initial rooms + current sensor states payload for POST /ingest."""
         ctx = self._discovered_context
@@ -1097,9 +1112,15 @@ class EchoMapHub:
         if isinstance(rooms, list) and rooms:
             payload["rooms"] = [dict(r) for r in rooms if isinstance(r, Mapping)]
 
+        csi_ftm_only = bool(self._detection_thresholds.get("csi_ftm_only", False))
         nodes = ctx.get("nodes", [])
         if isinstance(nodes, list) and nodes:
-            payload["nodes"] = [dict(n) for n in nodes if isinstance(n, Mapping)]
+            payload["nodes"] = [
+                dict(n)
+                for n in nodes
+                if isinstance(n, Mapping)
+                and (not csi_ftm_only or str(n.get("kind") or "").lower() != "plug")
+            ]
 
         entry_doors = ctx.get("entry_door_sensors", [])
         if isinstance(entry_doors, list):
@@ -1108,6 +1129,9 @@ class EchoMapHub:
         refreshed_people = self.refresh_known_people_states()
         if refreshed_people or self._tracked_people_opt:
             payload["known_people"] = refreshed_people
+
+        if self._detection_thresholds:
+            payload["detection_thresholds"] = dict(self._detection_thresholds)
 
         states = getattr(self._hass, "states", None)
         get_state = getattr(states, "get", None)
@@ -1166,9 +1190,15 @@ class EchoMapHub:
                         plug_item["floor_id"] = floor_id
                     plug_states.append(plug_item)
 
+            unavailable_sensors: list[str] = []
             for eid in ctx.get("csi_sensors", []):
                 state_obj = get_state(eid)
                 if state_obj is None:
+                    unavailable_sensors.append(str(eid))
+                    continue
+                raw_csi_state = str(getattr(state_obj, "state", "") or "").strip().lower()
+                if raw_csi_state in {"", "unknown", "unavailable"}:
+                    unavailable_sensors.append(str(eid))
                     continue
                 parsed_csi = _parse_finite_float(getattr(state_obj, "state", None))
                 if parsed_csi is not None:
@@ -1176,8 +1206,10 @@ class EchoMapHub:
 
             if door_events:
                 payload["door_events"] = door_events
-            if plug_states:
+            if plug_states and not csi_ftm_only:
                 payload["plug_states"] = plug_states
+            if unavailable_sensors:
+                payload["unavailable_sensors"] = unavailable_sensors
             if csi_samples:
                 payload["csi_samples"] = csi_samples
 

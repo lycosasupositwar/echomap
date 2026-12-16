@@ -103,16 +103,30 @@ except ImportError:  # pragma: no cover - lightweight fallback for unit tests
 
 from .const import (
     CONF_AUTO_DISCOVER,
+    CONF_CSI_BREATHING_THRESHOLD,
+    CONF_CSI_FTM_ONLY,
+    CONF_CSI_PRESENCE_THRESHOLD,
     CONF_CSI_SENSORS,
     CONF_DETERMINISTIC_ENTITIES,
     CONF_ENGINE_URL,
     CONF_ENTRY_DOOR_SENSORS,
     CONF_EXCLUDED_ENTITIES,
+    CONF_FTM_DELTA_THRESHOLD_M,
+    CONF_INACTIVITY_TIMEOUT_SECONDS,
+    CONF_LQI_DELTA_THRESHOLD,
+    CONF_PLUG_POWER_THRESHOLD_W,
     CONF_POLL_INTERVAL,
     CONF_ROOM_ENTITIES,
     CONF_TRACKED_PEOPLE,
     DEFAULT_AUTO_DISCOVER,
+    DEFAULT_CSI_BREATHING_THRESHOLD,
+    DEFAULT_CSI_FTM_ONLY,
+    DEFAULT_CSI_PRESENCE_THRESHOLD,
     DEFAULT_ENGINE_URL,
+    DEFAULT_FTM_DELTA_THRESHOLD_M,
+    DEFAULT_INACTIVITY_TIMEOUT_SECONDS,
+    DEFAULT_LQI_DELTA_THRESHOLD,
+    DEFAULT_PLUG_POWER_THRESHOLD_W,
     DEFAULT_POLL_INTERVAL_SECONDS,
     DOMAIN,
 )
@@ -178,6 +192,32 @@ def _build_user_schema(default_url: str, default_interval: float) -> Any:
     )
 
 
+def _number_selector_field(
+    *, min_val: float, max_val: float, step: float, unit: str | None = None
+) -> Any:
+    if selector is not None and hasattr(selector, "NumberSelector"):
+        cfg_kwargs: dict[str, Any] = {
+            "min": min_val,
+            "max": max_val,
+            "step": step,
+            "mode": selector.NumberSelectorMode.BOX,
+        }
+        if unit:
+            cfg_kwargs["unit_of_measurement"] = unit
+        return selector.NumberSelector(selector.NumberSelectorConfig(**cfg_kwargs))
+    return vol.Coerce(float) if vol is not None else float
+
+
+def _clamp_float_option(raw: Any, default: float, min_val: float, max_val: float) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return round(min(max_val, max(min_val, val)), 4)
+
+
 def _entity_selector_field(domain: str | list[str] | None = None) -> Any:
     if selector is not None:
         if domain is not None:
@@ -196,6 +236,9 @@ def _build_options_schema(options: dict[str, Any], data: dict[str, Any]) -> Any:
     default_auto_discover = bool(
         options.get(CONF_AUTO_DISCOVER, DEFAULT_AUTO_DISCOVER)
     )
+    default_csi_ftm_only = bool(
+        options.get(CONF_CSI_FTM_ONLY, DEFAULT_CSI_FTM_ONLY)
+    )
     default_excluded = _normalize_entity_list(options.get(CONF_EXCLUDED_ENTITIES, []))
     default_rooms = _normalize_entity_list(options.get(CONF_ROOM_ENTITIES, []))
     default_det = _normalize_entity_list(options.get(CONF_DETERMINISTIC_ENTITIES, []))
@@ -204,17 +247,62 @@ def _build_options_schema(options: dict[str, Any], data: dict[str, Any]) -> Any:
         options.get(CONF_ENTRY_DOOR_SENSORS, [])
     )
     default_people = _normalize_entity_list(options.get(CONF_TRACKED_PEOPLE, []))
+    default_csi_presence = _clamp_float_option(
+        options.get(CONF_CSI_PRESENCE_THRESHOLD, DEFAULT_CSI_PRESENCE_THRESHOLD),
+        DEFAULT_CSI_PRESENCE_THRESHOLD,
+        0.01,
+        5.0,
+    )
+    default_csi_breathing = _clamp_float_option(
+        options.get(CONF_CSI_BREATHING_THRESHOLD, DEFAULT_CSI_BREATHING_THRESHOLD),
+        DEFAULT_CSI_BREATHING_THRESHOLD,
+        0.01,
+        5.0,
+    )
+    default_ftm_delta = _clamp_float_option(
+        options.get(CONF_FTM_DELTA_THRESHOLD_M, DEFAULT_FTM_DELTA_THRESHOLD_M),
+        DEFAULT_FTM_DELTA_THRESHOLD_M,
+        0.05,
+        3.0,
+    )
+    default_lqi_delta = _clamp_float_option(
+        options.get(CONF_LQI_DELTA_THRESHOLD, DEFAULT_LQI_DELTA_THRESHOLD),
+        DEFAULT_LQI_DELTA_THRESHOLD,
+        1.0,
+        60.0,
+    )
+    default_plug_w = _clamp_float_option(
+        options.get(CONF_PLUG_POWER_THRESHOLD_W, DEFAULT_PLUG_POWER_THRESHOLD_W),
+        DEFAULT_PLUG_POWER_THRESHOLD_W,
+        1.0,
+        500.0,
+    )
+    default_inactivity_s = _clamp_float_option(
+        options.get(
+            CONF_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_INACTIVITY_TIMEOUT_SECONDS
+        ),
+        DEFAULT_INACTIVITY_TIMEOUT_SECONDS,
+        0.0,
+        120.0,
+    )
 
     if vol is None:
         return {
             CONF_POLL_INTERVAL: default_interval,
             CONF_AUTO_DISCOVER: default_auto_discover,
+            CONF_CSI_FTM_ONLY: default_csi_ftm_only,
             CONF_EXCLUDED_ENTITIES: default_excluded,
             CONF_ROOM_ENTITIES: default_rooms,
             CONF_DETERMINISTIC_ENTITIES: default_det,
             CONF_CSI_SENSORS: default_csi,
             CONF_ENTRY_DOOR_SENSORS: default_entry_doors,
             CONF_TRACKED_PEOPLE: default_people,
+            CONF_CSI_PRESENCE_THRESHOLD: default_csi_presence,
+            CONF_CSI_BREATHING_THRESHOLD: default_csi_breathing,
+            CONF_FTM_DELTA_THRESHOLD_M: default_ftm_delta,
+            CONF_LQI_DELTA_THRESHOLD: default_lqi_delta,
+            CONF_PLUG_POWER_THRESHOLD_W: default_plug_w,
+            CONF_INACTIVITY_TIMEOUT_SECONDS: default_inactivity_s,
         }
 
     entity_sel = _entity_selector_field()
@@ -226,6 +314,7 @@ def _build_options_schema(options: dict[str, Any], data: dict[str, Any]) -> Any:
                 float
             ),
             vol.Optional(CONF_AUTO_DISCOVER, default=default_auto_discover): bool,
+            vol.Optional(CONF_CSI_FTM_ONLY, default=default_csi_ftm_only): bool,
             vol.Optional(CONF_EXCLUDED_ENTITIES, default=default_excluded): entity_sel,
             vol.Optional(CONF_ROOM_ENTITIES, default=default_rooms): entity_sel,
             vol.Optional(
@@ -236,6 +325,24 @@ def _build_options_schema(options: dict[str, Any], data: dict[str, Any]) -> Any:
                 CONF_ENTRY_DOOR_SENSORS, default=default_entry_doors
             ): entry_door_sel,
             vol.Optional(CONF_TRACKED_PEOPLE, default=default_people): people_sel,
+            vol.Optional(
+                CONF_CSI_PRESENCE_THRESHOLD, default=default_csi_presence
+            ): _number_selector_field(min_val=0.01, max_val=5.0, step=0.01),
+            vol.Optional(
+                CONF_CSI_BREATHING_THRESHOLD, default=default_csi_breathing
+            ): _number_selector_field(min_val=0.01, max_val=5.0, step=0.01),
+            vol.Optional(
+                CONF_FTM_DELTA_THRESHOLD_M, default=default_ftm_delta
+            ): _number_selector_field(min_val=0.05, max_val=3.0, step=0.05, unit="m"),
+            vol.Optional(
+                CONF_LQI_DELTA_THRESHOLD, default=default_lqi_delta
+            ): _number_selector_field(min_val=1.0, max_val=60.0, step=1.0),
+            vol.Optional(
+                CONF_PLUG_POWER_THRESHOLD_W, default=default_plug_w
+            ): _number_selector_field(min_val=1.0, max_val=500.0, step=1.0, unit="W"),
+            vol.Optional(
+                CONF_INACTIVITY_TIMEOUT_SECONDS, default=default_inactivity_s
+            ): _number_selector_field(min_val=0.0, max_val=120.0, step=0.5, unit="s"),
         }
     )
 
@@ -328,6 +435,9 @@ class EchoMapOptionsFlow(config_entries.OptionsFlow):
                         CONF_AUTO_DISCOVER: bool(
                             user_input.get(CONF_AUTO_DISCOVER, DEFAULT_AUTO_DISCOVER)
                         ),
+                        CONF_CSI_FTM_ONLY: bool(
+                            user_input.get(CONF_CSI_FTM_ONLY, DEFAULT_CSI_FTM_ONLY)
+                        ),
                         CONF_EXCLUDED_ENTITIES: _normalize_entity_list(
                             user_input.get(CONF_EXCLUDED_ENTITIES)
                         ),
@@ -345,6 +455,59 @@ class EchoMapOptionsFlow(config_entries.OptionsFlow):
                         ),
                         CONF_TRACKED_PEOPLE: _normalize_entity_list(
                             user_input.get(CONF_TRACKED_PEOPLE)
+                        ),
+                        CONF_CSI_PRESENCE_THRESHOLD: _clamp_float_option(
+                            user_input.get(
+                                CONF_CSI_PRESENCE_THRESHOLD,
+                                DEFAULT_CSI_PRESENCE_THRESHOLD,
+                            ),
+                            DEFAULT_CSI_PRESENCE_THRESHOLD,
+                            0.01,
+                            5.0,
+                        ),
+                        CONF_CSI_BREATHING_THRESHOLD: _clamp_float_option(
+                            user_input.get(
+                                CONF_CSI_BREATHING_THRESHOLD,
+                                DEFAULT_CSI_BREATHING_THRESHOLD,
+                            ),
+                            DEFAULT_CSI_BREATHING_THRESHOLD,
+                            0.01,
+                            5.0,
+                        ),
+                        CONF_FTM_DELTA_THRESHOLD_M: _clamp_float_option(
+                            user_input.get(
+                                CONF_FTM_DELTA_THRESHOLD_M,
+                                DEFAULT_FTM_DELTA_THRESHOLD_M,
+                            ),
+                            DEFAULT_FTM_DELTA_THRESHOLD_M,
+                            0.05,
+                            3.0,
+                        ),
+                        CONF_LQI_DELTA_THRESHOLD: _clamp_float_option(
+                            user_input.get(
+                                CONF_LQI_DELTA_THRESHOLD, DEFAULT_LQI_DELTA_THRESHOLD
+                            ),
+                            DEFAULT_LQI_DELTA_THRESHOLD,
+                            1.0,
+                            60.0,
+                        ),
+                        CONF_PLUG_POWER_THRESHOLD_W: _clamp_float_option(
+                            user_input.get(
+                                CONF_PLUG_POWER_THRESHOLD_W,
+                                DEFAULT_PLUG_POWER_THRESHOLD_W,
+                            ),
+                            DEFAULT_PLUG_POWER_THRESHOLD_W,
+                            1.0,
+                            500.0,
+                        ),
+                        CONF_INACTIVITY_TIMEOUT_SECONDS: _clamp_float_option(
+                            user_input.get(
+                                CONF_INACTIVITY_TIMEOUT_SECONDS,
+                                DEFAULT_INACTIVITY_TIMEOUT_SECONDS,
+                            ),
+                            DEFAULT_INACTIVITY_TIMEOUT_SECONDS,
+                            0.0,
+                            120.0,
                         ),
                     },
                 )

@@ -27,16 +27,30 @@
         "data": {
           "poll_interval": "Refresh interval (seconds)",
           "auto_discover": "Automatically discover HA rooms and sensors",
+          "csi_ftm_only": "ESP32 Wi-Fi CSI/FTM only mode (ignore Zigbee plugs/LQI)",
           "excluded_entities": "Excluded entities from auto-discovery",
           "room_entities": "Room or subzone entities",
           "deterministic_entities": "Zigbee door, window, or power plug entities",
           "csi_sensors": "Wi-Fi CSI sensor entities",
           "entry_door_sensors": "Entry door / garage sensors (optional)",
-          "tracked_people": "Tracked residents / mobile trackers (optional)"
+          "tracked_people": "Tracked residents / mobile trackers (optional)",
+          "csi_presence_threshold": "Wi-Fi CSI presence threshold",
+          "csi_breathing_threshold": "Wi-Fi CSI static breathing threshold",
+          "ftm_delta_threshold_m": "Wi-Fi FTM distance delta threshold (m)",
+          "lqi_delta_threshold": "Zigbee LQI drop threshold",
+          "plug_power_threshold_w": "Smart plug active power threshold (W)",
+          "inactivity_timeout_seconds": "Target disappearance delay (seconds, 0 = instant)"
         },
         "data_description": {
+          "csi_ftm_only": "When enabled, only ESP32 Wi-Fi CSI/FTM nodes are used for RF mapping and presence tracking (Zigbee plugs and LQI links are ignored).",
           "entry_door_sensors": "Select one or more binary_sensor entities used to correlate resident arrivals. If left empty, all discovered door and garage_door sensors are used.",
-          "tracked_people": "Select person or mobile device_tracker entities to identify targets and detect an empty home. Leave empty to auto-discover residents."
+          "tracked_people": "Select person or mobile device_tracker entities to identify targets and detect an empty home. Leave empty to auto-discover residents.",
+          "csi_presence_threshold": "Minimum CSI variance required to trigger a Wi-Fi CSI presence detection.",
+          "csi_breathing_threshold": "Minimum CSI breathing energy required to keep a static target confirmed.",
+          "ftm_delta_threshold_m": "Minimum IEEE 802.11mc FTM distance variation (in meters) used for FTM presence calibration.",
+          "lqi_delta_threshold": "Minimum Zigbee LQI drop required to detect link disturbance.",
+          "plug_power_threshold_w": "Minimum active power (in watts) on a smart plug to confirm room occupancy.",
+          "inactivity_timeout_seconds": "Delay in seconds before removing a target when no signal is detected. Set to 0 for instant disappearance."
         }
       }
     },

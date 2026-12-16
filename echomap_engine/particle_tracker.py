@@ -2264,7 +2264,10 @@ class ParticleTracker:
                         wasp_confirmed=True,
                     )
                 else:
-                    if (ts - track.last_active_ts) > self.inactivity_timeout_s:
+                    if (
+                        self.inactivity_timeout_s <= 0.0
+                        or (ts - track.last_active_ts) > self.inactivity_timeout_s
+                    ):
                         expired_track_ids.append(tid)
                         continue
                     track.particles = self._apply_bounded_motion(
