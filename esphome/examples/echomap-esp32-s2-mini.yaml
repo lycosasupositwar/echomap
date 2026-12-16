@@ -48,22 +48,51 @@ wifi:
 
 # Composant externe EchoMap chargé directement depuis le dépôt officiel
 external_components:
-  - source: github://lycosasupositwar/echomap@main
-    path: esphome/components
+  - source:
+      type: git
+      url: https://github.com/lycosasupositwar/echomap
+      ref: main
+      path: esphome/components
     components: [csi_ftm_node]
+
+# Force le chargement du composant core `sensor` (évite l'erreur sensor.h manquant
+# tant que AUTO_LOAD = ["sensor"] n'est pas déclaré dans csi_ftm_node/__init__.py)
+sensor:
+  - platform: uptime
+    name: "Uptime"
+    internal: true
 
 csi_ftm_node:
   id: echomap_node
   update_interval: 500ms
-  sample_window_size: 128
-  ftm_enabled: true
-  # Décommentez et renseignez la MAC d'un point d'accès ou d'un autre nœud FTM répondeur :
+  # Fenêtre courte pour mieux capter les déplacements sans les noyer dans la moyenne
+  sample_window_size: 32
+  # Laissez sur false si votre box/AP ne supporte pas le 802.11mc FTM (ex. Freebox)
+  ftm_enabled: false
+  # Décommentez avec ftm_enabled: true si vous avez un AP ou un autre ESP32 répondeur FTM :
   # ftm_peer_mac: "AA:BB:CC:DD:EE:FF"
   ftm_frame_count: 16
   ftm_burst_period: 2
   variance_sensor:
     name: "${room_name} CSI Variance"
+    filters:
+      - median:
+          window_size: 3
+          send_every: 1
+      # Optionnel : décommentez et adaptez le seuil juste au-dessus du bruit pièce vide
+      # - lambda: |-
+      #     if (x < 0.90) return 0.0;
+      #     return x;
   low_freq_energy_sensor:
     name: "${room_name} CSI Respiration"
-  ftm_distance_sensor:
-    name: "${room_name} FTM Distance"
+    filters:
+      - median:
+          window_size: 5
+          send_every: 2
+      # Optionnel : décommentez et adaptez selon la valeur au repos dans la pièce
+      # - lambda: |-
+      #     if (x < 0.007) return 0.0;
+      #     return x;
+  # Décommentez uniquement si ftm_enabled: true avec un répondeur FTM compatible :
+  # ftm_distance_sensor:
+  #   name: "${room_name} FTM Distance"
